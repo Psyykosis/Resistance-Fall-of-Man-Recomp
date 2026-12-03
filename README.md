@@ -60,6 +60,7 @@ If you hit a problem, let me know how to reproduce it and what it was, and if yo
 - FSR causing ghosting with some things like the sky at some rare moments.
 - One unknown, Rollers. On RPCS3, Rollers were the biggest problem, they would always crash your game when they come on screen unless you used OpenGL, Rollers would crash the game when on screen. This may be fixed or may not be, considering this uses DirectX 12 and not Vulkan. I have yet to get to where they spawn, I believe it is in Bracknell.
 - Out of bounds water like off the dock in Grimsby or under the bridge in Manchester has some triangles on it.
+- Custcenes jittering slightly.
 
 ## Some Plans
 
@@ -75,3 +76,12 @@ If you hit a problem, let me know how to reproduce it and what it was, and if yo
 - The port's own code: MIT, see `LICENSE`.
 
 *Resistance: Fall of Man* is © Sony Interactive Entertainment, developed by Insomniac Games. This is an unofficial fan project, not affiliated with or endorsed by Sony or Insomniac. Please own the game you play.
+
+## Questions
+
+Instagram: @psyykosis
+Snapchat: @travisstodd2021
+
+## I'd Like To Mention
+
+I haven't been the most active lately on these recomp projects mainly because of price for the subscription to Claude, but I love seeing what the community has done with what I randomly decided to try and throw on Github one day. This project coincided within a month of the 20th anniversary of the game's release, which I only just now realized, and we've made more of a "remaster" at heart than Sony has. I have been considering getting back into these projects. I've added my Instagram and Snapchat to this repository so anyone can get into contact with me if needed. The reddit post I first posted this link at is my friend's profile, I had him post it for me as I don't have reddit anymore. I am excited to see what people do with Resistance 2 and 3!
