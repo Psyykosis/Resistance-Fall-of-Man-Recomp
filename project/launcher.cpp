@@ -22,6 +22,8 @@
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <algorithm>
+#include <string>
+#include <vector>
 namespace Gdiplus { using std::min; using std::max; }
 #include <gdiplus.h>
 #include <stdio.h>
@@ -1010,10 +1012,28 @@ static void restore_graphics()
     toast("Display and Graphics settings restored to their defaults.");
 }
 
+// v193: run.bat with no console window at all (CREATE_NO_WINDOW, so Windows
+// Terminal never opens one either). RFOM_HIDDEN tells run.bat to skip its
+// closing "pause", which nobody could see. The log still goes to logs\run.log.
+static bool launch_game()
+{
+    SetEnvironmentVariableA("RFOM_HIDDEN", "1");
+    char comspec[MAX_PATH];
+    if (!GetEnvironmentVariableA("ComSpec", comspec, MAX_PATH)) strcpy(comspec, "C:\\Windows\\System32\\cmd.exe");
+    std::string cl = std::string("\"") + comspec + "\" /c \"\"" + path_of("run.bat") + "\"\"";
+    std::vector<char> b(cl.begin(), cl.end()); b.push_back(0);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = {};
+    if (!CreateProcessA(comspec, b.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, g_dir, &si, &pi))
+        return false;
+    AllowSetForegroundWindow(ASFW_ANY);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return true;
+}
+
 static void play()
 {
     save_settings(); ctl_save();
-    if ((INT_PTR)ShellExecuteA(g_hw, "open", path_of("run.bat").c_str(), NULL, g_dir, SW_SHOWMINNOACTIVE) <= 32) {
+    if (!launch_game()) {
         MessageBoxA(g_hw, "Could not start run.bat. Is the game built? (Run Setup.bat first.)", "Launcher", MB_ICONERROR);
         return;
     }
@@ -1185,6 +1205,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int show)
     load_settings();
     ctl_load();
 
+    // "Launcher.exe --play": straight into the game, no launcher window, no console
+    if (cmd && strstr(cmd, "--play")) {
+        if (!launch_game()) MessageBoxA(NULL, "Could not start run.bat. Is the game built? (Run Setup.bat first.)", "Launcher", MB_ICONERROR);
+        return 0;
+    }
     GdiplusStartupInput gsi; GdiplusStartup(&g_gdip, &gsi, NULL);
 
     WNDCLASSEXA wc = { sizeof wc };

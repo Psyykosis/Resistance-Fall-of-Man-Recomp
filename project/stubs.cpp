@@ -47,6 +47,11 @@
 
 extern "C" uint8_t* vm_base;
 extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*));
+#ifdef _WIN32
+extern "C" int  rsx_d3d12_handoff_info(char* out, int n);
+extern "C" void* rsx_d3d12_hwnd(void);
+extern "C" volatile int g_audio_handoff_mute;
+#endif
 
 static std::string guest_str(uint32_t ea)
 {
@@ -139,6 +144,19 @@ static void hle_game_process_exitspawn(ppu_context* ctx)
           SetEnvironmentVariableA(p.first.c_str(), p.second.c_str());
           fprintf(stderr, "[exitspawn] child env %s=%s\n", p.first.c_str(), p.second.c_str());
       } }
+    /* v193: seamless handoff. This window stays up (quiet) while the next
+     * program boots hidden behind it in the same place; the newcomer shows its
+     * window once frames flow, then signals the event and this one exits.
+     * PS3_NO_HANDOFF=1 = the old close-then-open behaviour. */
+    HANDLE hevt = NULL; char hinfo[192] = {0};
+    if (!getenv("PS3_NO_HANDOFF") && rsx_d3d12_handoff_info(hinfo, (int)sizeof hinfo)) {
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        hevt = CreateEventA(&sa, TRUE, FALSE, NULL);
+    }
+    { char evs[32]; snprintf(evs, sizeof evs, "%llu", (unsigned long long)(uintptr_t)hevt);
+      SetEnvironmentVariableA("PS3_HANDOFF", hevt ? hinfo : NULL);
+      SetEnvironmentVariableA("PS3_HANDOFF_EVENT", hevt ? evs : NULL);
+      if (hevt) fprintf(stderr, "[exitspawn] handoff window %s%c", hinfo, 10); }
     std::string cmd = "\"" + target_exe + "\" \"" + target_elf + "\"";
     STARTUPINFOA si; PROCESS_INFORMATION pi;
     ZeroMemory(&si, sizeof si); si.cb = sizeof si;
@@ -152,6 +170,28 @@ static void hle_game_process_exitspawn(ppu_context* ctx)
         fprintf(stderr, "[exitspawn] started %s\n", target_exe.c_str());
         fflush(stderr);
         CloseHandle(pi.hThread);
+        if (hevt) {
+            AllowSetForegroundWindow(pi.dwProcessId);
+            g_audio_handoff_mute = 1;
+            SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+            /* Keep this window answering while we wait if this thread owns it,
+             * or Windows ghosts it as "Not Responding" after 5 s. */
+            HWND hw = (HWND)rsx_d3d12_hwnd();
+            const bool owner = hw && GetWindowThreadProcessId(hw, NULL) == GetCurrentThreadId();
+            HANDLE hs[2] = { hevt, pi.hProcess };
+            const ULONGLONG t0 = GetTickCount64();
+            DWORD r = WAIT_TIMEOUT;
+            while (GetTickCount64() - t0 < 90000) {
+                r = owner ? MsgWaitForMultipleObjects(2, hs, FALSE, 100, QS_ALLINPUT)
+                          : WaitForMultipleObjects(2, hs, FALSE, 100);
+                if (r == WAIT_OBJECT_0 || r == WAIT_OBJECT_0 + 1) break;
+                if (owner) { MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageA(&m); } }
+            }
+            fprintf(stderr, "[exitspawn] handoff %s after %llu ms\n",
+                    r == WAIT_OBJECT_0 ? "done" : r == WAIT_OBJECT_0 + 1 ? "aborted (new program exited)" : "timed out",
+                    (unsigned long long)(GetTickCount64() - t0));
+            fflush(stderr);
+        }
         CloseHandle(pi.hProcess);
     } else {
         fprintf(stderr, "[exitspawn] FAILED to start %s (error %lu)\n", target_exe.c_str(), GetLastError());

@@ -939,6 +939,10 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_SIZE:
         InterlockedExchange(&s_sc_resize, 1);   /* the render thread resizes the swap chain */
+        if (wp == SIZE_MINIMIZED) fprintf(stderr, "[window] minimized t=%llu%c", (unsigned long long)GetTickCount64(), 10);
+        break;
+    case WM_ACTIVATEAPP:   /* v193d: handoff diagnostics */
+        fprintf(stderr, "[window] %s t=%llu%c", wp ? "activated" : "deactivated", (unsigned long long)GetTickCount64(), 10);
         break;
     case WM_SYSKEYDOWN:
         if (wp == VK_RETURN && (lp & (1 << 29))) {   /* Alt+Enter */
@@ -950,8 +954,14 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == VK_RETURN) return 0;   /* no "ding" on Alt+Enter */
         break;
     case WM_CLOSE:
+        /* v193: closing the window (X / Alt+F4) ends the game. It used to only
+         * close the window and leave the program running invisibly until the
+         * console was closed. Terminate (no DLL teardown) so a guest thread
+         * holding a lock cannot hang the exit. */
         s_d3d.window_closed = 1;
-        DestroyWindow(hwnd);
+        fprintf(stderr, "[window] closed by the user -- exiting%c", 10);
+        fflush(stderr); fflush(stdout);
+        TerminateProcess(GetCurrentProcess(), 0);
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -984,10 +994,80 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SETCURSOR: {
         extern volatile int g_kbm_capture;
         if (g_kbm_capture && LOWORD(lp) == HTCLIENT) { SetCursor(NULL); return TRUE; }
+        /* v193f: the class has no cursor (so none flashes up while the window
+         * is new and its thread is busy); show the arrow when released. */
+        if (!g_kbm_capture && LOWORD(lp) == HTCLIENT) { SetCursor(LoadCursor(NULL, IDC_ARROW)); return TRUE; }
         break; }
     }
     return DefWindowProcA(hwnd, msg, wp, lp);
 }
+
+/* Resistance port v193: seamless exitspawn handoff (see create_window and
+ * stubs.cpp hle_game_process_exitspawn). 1 = window hidden, 2 = shown, waiting
+ * a few frames before telling the old program to exit. */
+static int      s_handoff = 0;
+static unsigned s_handoff_n = 0;
+static ULONGLONG s_handoff_vis_t = 0;
+static HWND      s_handoff_prev = NULL;   /* the outgoing program's window */
+static void handoff_step(void)
+{
+    HWND h = s_d3d.hwnd;
+    if (!h) return;
+    ++s_handoff_n;
+    if (s_handoff == 1 && s_handoff_n >= 2) {
+        /* On the window's own thread show it now; from another thread the
+         * request is queued and only happens when that thread next pumps. */
+        /* v193d: show it UNDER the outgoing window, not on top, and without
+         * activating it: it gets composed and starts showing frames while
+         * still covered, so nothing is ever uncovered while it appears. */
+        HWND after = (s_handoff_prev && IsWindow(s_handoff_prev)) ? s_handoff_prev : HWND_TOP;
+        const UINT f = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE;
+        if (GetWindowThreadProcessId(h, NULL) == GetCurrentThreadId())
+            SetWindowPos(h, after, 0, 0, 0, 0, f);
+        else
+            SetWindowPos(h, after, 0, 0, 0, 0, f | SWP_ASYNCWINDOWPOS);
+        s_handoff = 2; s_handoff_n = 0; s_handoff_vis_t = 0;
+        fprintf(stderr, "[handoff] show requested t=%llu%c", (unsigned long long)GetTickCount64(), 10);
+    } else if (s_handoff == 2) {
+        /* v193b: only count frames presented while the window is really on
+         * screen. Counting from the request let the old program exit before
+         * the (busy) owner thread had shown us: a desktop flash. */
+        if (!IsWindowVisible(h)) { s_handoff_n = 0; return; }
+        if (!s_handoff_vis_t) { s_handoff_vis_t = GetTickCount64(); s_handoff_n = 0;
+            fprintf(stderr, "[handoff] window visible t=%llu%c", (unsigned long long)GetTickCount64(), 10); return; }
+        if (s_handoff_n < 6 || GetTickCount64() - s_handoff_vis_t < 150) return;
+        /* Now on top of the old window (already composed underneath), then
+         * the old program may go. */
+        SetForegroundWindow(h);
+        if (GetWindowThreadProcessId(h, NULL) != GetCurrentThreadId())
+            SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
+        else
+            SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        const char* ev = getenv("PS3_HANDOFF_EVENT");
+        if (ev) {
+            HANDLE e = (HANDLE)(uintptr_t)_strtoui64(ev, NULL, 10);
+            if (e) { SetEvent(e); CloseHandle(e); }
+        }
+        SetEnvironmentVariableA("PS3_HANDOFF", NULL);
+        SetEnvironmentVariableA("PS3_HANDOFF_EVENT", NULL);
+        s_handoff = 0;
+        fprintf(stderr, "[handoff] previous program told to exit t=%llu%c", (unsigned long long)GetTickCount64(), 10);
+    }
+}
+/* For the outgoing side: this window's placement as PS3_HANDOFF wants it.
+ * 0 when there is nothing to hand over (no window, hidden or minimised). */
+int rsx_d3d12_handoff_info(char* out, int n)
+{
+    HWND h = s_d3d.hwnd;
+    if (!h || !IsWindowVisible(h) || IsIconic(h) || s_d3d.window_closed) return 0;
+    RECT r; if (!GetWindowRect(h, &r)) return 0;
+    RECT w = s_disp_borderless ? s_disp_windowed_rect : r;
+    snprintf(out, (size_t)n, "%ld,%ld,%ld,%ld,%d,%ld,%ld,%ld,%ld,%llu",
+             r.left, r.top, r.right - r.left, r.bottom - r.top, s_disp_borderless ? 1 : 0,
+             w.left, w.top, w.right, w.bottom, (unsigned long long)(uintptr_t)h);
+    return 1;
+}
+void* rsx_d3d12_hwnd(void) { return (void*)s_d3d.hwnd; }
 
 static HWND create_window(u32 width, u32 height, const char* title)
 {
@@ -996,7 +1076,19 @@ static HWND create_window(u32 width, u32 height, const char* title)
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = d3d12_wndproc;
     wc.hInstance = GetModuleHandle(NULL);
-    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hCursor = NULL;   /* v193f: see WM_SETCURSOR */
+    /* v193g: the launcher's icon (build\launcher_game.ico, made at build time
+     * from the player's own game files) on the game window and taskbar too. */
+    { char ip[MAX_PATH]; DWORD n = GetModuleFileNameA(NULL, ip, MAX_PATH);
+      char* sl = n ? strrchr(ip, '\\') : NULL;
+      if (sl) { *sl = 0; sl = strrchr(ip, '\\'); }
+      if (sl && (size_t)(sl - ip) + 32 < sizeof ip) {
+          strcpy(sl, "\\build\\launcher_game.ico");
+          wc.hIcon   = (HICON)LoadImageA(NULL, ip, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
+          wc.hIconSm = (HICON)LoadImageA(NULL, ip, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                         GetSystemMetrics(SM_CYSMICON), LR_LOADFROMFILE);
+      } }
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);  /* v193b: black, never see-through, before the first frame */
     wc.lpszClassName = "ps3recomp_d3d12";
     RegisterClassExA(&wc);
 
@@ -1008,15 +1100,45 @@ static HWND create_window(u32 width, u32 height, const char* title)
     RECT wr = {0, 0, (LONG)cw, (LONG)ch};
     AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
 
+    /* v193e: no "Not Responding" ghost window. The thread that owns this
+     * window is the game's main thread, which does not pump messages while a
+     * level loads; after 5 s Windows swapped in a ghost copy of the window,
+     * which took focus away (cursor, taskbar and other windows showed up). */
+    DisableProcessWindowsGhosting();
     /* Keep the display awake (see rsx_null_backend.c). */
     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    /* Resistance port v193: seamless exitspawn. The program that exitspawned
+     * us is still on screen; PS3_HANDOFF carries its window placement
+     * ("x,y,w,h,borderless,wl,wt,wr,wb"). Open hidden in exactly that place
+     * and style, and show only once frames are flowing (handoff_step). */
+    int ho = 0, hx = 0, hy = 0, hw_ = 0, hh = 0, hb = 0; RECT hwr = {0};
+    { const char* he = getenv("PS3_HANDOFF"); unsigned long long ph = 0;
+      if (he && sscanf(he, "%d,%d,%d,%d,%d,%ld,%ld,%ld,%ld,%llu", &hx, &hy, &hw_, &hh, &hb,
+                       &hwr.left, &hwr.top, &hwr.right, &hwr.bottom, &ph) >= 9 &&
+          hw_ >= 160 && hh >= 120) { ho = 1; s_handoff_prev = (HWND)(uintptr_t)ph; } }
     HWND hw = CreateWindowExA(
         0, "ps3recomp_d3d12",
         title ? title : "ps3recomp (D3D12)",
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT,
-        wr.right - wr.left, wr.bottom - wr.top,
+        ho ? (hb ? WS_POPUP : WS_OVERLAPPEDWINDOW) : (WS_OVERLAPPEDWINDOW | WS_VISIBLE),
+        ho ? hx : CW_USEDEFAULT, ho ? hy : CW_USEDEFAULT,
+        ho ? hw_ : wr.right - wr.left, ho ? hh : wr.bottom - wr.top,
         NULL, NULL, GetModuleHandle(NULL), NULL);
+    /* v193c: no DWM open/close fade on this window. During the exitspawn
+     * handoff the new window's fade-in and the old one's fade-out overlapped
+     * and the desktop showed through for a moment (a blue-tinted flash). */
+    if (hw) {
+        typedef HRESULT (WINAPI *dwm_set_t)(HWND, DWORD, LPCVOID, DWORD);
+        HMODULE dm = LoadLibraryA("dwmapi.dll");
+        dwm_set_t set = dm ? (dwm_set_t)GetProcAddress(dm, "DwmSetWindowAttribute") : NULL;
+        if (set) { BOOL off = TRUE; set(hw, 3 /* DWMWA_TRANSITIONS_FORCEDISABLED */, &off, sizeof off); }
+    }
+    if (hw && ho) {
+        s_disp_borderless = hb ? 1 : 0;
+        s_disp_windowed_rect = hwr;
+        s_handoff = 1;
+        fprintf(stderr, "[handoff] window opened hidden at %d,%d %dx%d (%s), shown once frames flow%c",
+                hx, hy, hw_, hh, hb ? "borderless" : "windowed", 10);
+    }
     /* Resistance port: raw mouse input for mouse-look (cellPad.c). */
     if (hw) {
         extern void* g_kbm_hwnd;
@@ -1027,7 +1149,7 @@ static HWND create_window(u32 width, u32 height, const char* title)
         if (!RegisterRawInputDevices(&rid, 1, sizeof rid))
             printf("[D3D12] raw mouse input unavailable (%lu)\n", GetLastError());
         /* v133: RSX_DISPLAY=borderless starts in borderless fullscreen. */
-        const char* dm = getenv("RSX_DISPLAY");
+        const char* dm = ho ? NULL : getenv("RSX_DISPLAY");
         if (dm && (!_stricmp(dm, "borderless") || !_stricmp(dm, "fullscreen") || !strcmp(dm, "1")))
             disp_set_borderless(hw, 1);
     }
@@ -1247,6 +1369,7 @@ static void present_blit(int vs)
     s_blit_fv[bi] = v;
     s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, (UINT)vs,
                                       (vs == 0 && s_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    if (s_handoff) handoff_step();
     s_vbb_index = (s_vbb_index + 1) % FRAME_COUNT;
 }
 

@@ -145,6 +145,9 @@ static u64            s_audio_start_us = 0;
 
 /* Mixing thread */
 static unsigned long long g_audio_dropped;   /* frames the device had no room for */
+/* Resistance port v193: set by the seamless exitspawn handoff (stubs.cpp) so the
+ * outgoing program goes quiet while the next one boots behind it. */
+volatile int g_audio_handoff_mute = 0;
 static volatile int  s_mix_thread_running = 0;
 static thread_t      s_mix_thread;
 #ifndef _WIN32
@@ -380,7 +383,7 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
         if (mute < 0) mute = getenv("PS3_MUTE") ? 1 : 0;
         memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
         s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples,
-                                               mute ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
+                                               (mute || g_audio_handoff_mute) ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
     }
 }
 

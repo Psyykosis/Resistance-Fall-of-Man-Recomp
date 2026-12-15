@@ -1,1 +1,5 @@
+#ifdef RFOM_GAMEICON
+1 ICON "launcher_game.ico"
+#else
 1 ICON "launcher.ico"
+#endif
