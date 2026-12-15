@@ -70,7 +70,11 @@ static void init_default_mappings(void)
         return;
     s_initialized = 1;
 
-    cellfs_add_path_mapping("/dev_hdd0/",  "gamedata/dev_hdd0/");
+    /* v194: PS3_HDD0_ROOT, as in ppu_fs.cpp / sys_fs.c, so all three path
+     * layers agree when the disc is read in place and /dev_hdd0 lives in the
+     * port folder. */
+    { const char* h0 = getenv("PS3_HDD0_ROOT");
+      cellfs_add_path_mapping("/dev_hdd0/", h0 && *h0 ? h0 : "gamedata/dev_hdd0/"); }
     const char* disc_root = getenv("PS3_VFS_ROOT");
     cellfs_add_path_mapping("/dev_bdvd/",
                            disc_root && *disc_root ? disc_root : "gamedata/dev_bdvd/");

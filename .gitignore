@@ -1,6 +1,9 @@
 # Nothing from the game is ever committed: these are all produced on the
 # player's PC from their own copy by Setup.bat.
 /gamefiles/
+/gamepath.txt
+/hdd0/
+/hdd1/
 /game/
 /gamedata/
 /recompiled/

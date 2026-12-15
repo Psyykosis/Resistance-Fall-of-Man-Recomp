@@ -1030,9 +1030,24 @@ static bool launch_game()
     return true;
 }
 
+// v194: not built yet (fresh download, or a build that failed): offer Setup
+// instead of starting run.bat into an error nobody sees.
+static bool game_built()
+{
+    return GetFileAttributesA(path_of("build\\ResistanceFoM.exe").c_str()) != INVALID_FILE_ATTRIBUTES &&
+           GetFileAttributesA(path_of("build_game\\ResistanceFoMGame.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+static bool offer_setup(HWND owner)
+{
+    if (MessageBoxA(owner, "The game isn't built yet (or the last build didn't finish).\n\nOpen Setup now?",
+                    "Resistance: Fall of Man", MB_YESNO | MB_ICONINFORMATION) != IDYES) return false;
+    return (INT_PTR)ShellExecuteA(owner, "open", path_of("Setup.bat").c_str(), NULL, g_dir, SW_SHOWMINNOACTIVE) > 32;
+}
+
 static void play()
 {
     save_settings(); ctl_save();
+    if (!game_built()) { if (offer_setup(g_hw)) DestroyWindow(g_hw); return; }
     if (!launch_game()) {
         MessageBoxA(g_hw, "Could not start run.bat. Is the game built? (Run Setup.bat first.)", "Launcher", MB_ICONERROR);
         return;
@@ -1207,6 +1222,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int show)
 
     // "Launcher.exe --play": straight into the game, no launcher window, no console
     if (cmd && strstr(cmd, "--play")) {
+        if (!game_built()) { offer_setup(NULL); return 0; }
         if (!launch_game()) MessageBoxA(NULL, "Could not start run.bat. Is the game built? (Run Setup.bat first.)", "Launcher", MB_ICONERROR);
         return 0;
     }

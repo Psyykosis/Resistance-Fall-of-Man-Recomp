@@ -44,12 +44,17 @@ echo Building the launcher...
 set "LRES="
 rem Launcher icon: made from your own game files (PS3 background art), never shipped
 set "GDIR=%~dp0gamefiles\PS3_GAME"
+set "GPATH="
+if exist gamepath.txt set /p GPATH=<gamepath.txt
+if defined GPATH set "GDIR=%GPATH%\PS3_GAME"
 if not exist build\launcher_game.ico if exist "%GDIR%\PIC1.PNG" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File tools\make_icon.ps1 "%GDIR%" build\launcher_game.ico > logs\build_icon.log 2>&1
 set "RCDEF="
 if exist build\launcher_game.ico set "RCDEF=/d RFOM_GAMEICON /i build"
 rc /nologo /i project %RCDEF% /fo build\launcher.res project\launcher.rc > logs\build_launcher_rc.log 2>&1 && set "LRES=build\launcher.res"
 clang-cl /nologo /O2 /EHsc /W0 project\launcher.cpp /Fo:build\launcher.obj /Fe:Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED %LRES% user32.lib gdi32.lib shell32.lib gdiplus.lib dwmapi.lib > logs\build_launcher.log 2>&1
 if errorlevel 1 (echo Launcher build failed - see logs\build_launcher.log) else (echo Launcher.exe built)
+rem Windows caches .exe icons: refresh it so a new launcher icon shows up straight away
+if exist "%SystemRoot%\System32\ie4uinit.exe" "%SystemRoot%\System32\ie4uinit.exe" -show >nul 2>&1
 
 rem FFmpeg (video decode) is loaded at run time: Setup.bat puts the DLLs in tools\ffmpeg_bin
 for %%D in (build build_game) do for %%F in (avcodec-61.dll avutil-59.dll swresample-5.dll) do if exist "tools\ffmpeg_bin\%%F" copy /Y "tools\ffmpeg_bin\%%F" %%D\ >nul

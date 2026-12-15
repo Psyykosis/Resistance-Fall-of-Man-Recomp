@@ -11,21 +11,20 @@ A static recompilation of the PS3 game *Resistance: Fall of Man* into a native W
 - A PC running Windows 10 or 11 (64-bit).
 - A CPU with AVX2: so basically Intel 4th gen or newer, or any AMD Ryzen. Older CPUs without AVX2 won't run it. If your CPU is from the last 10-15 years it'll work.
 - A DirectX 12 GPU. Only been tested on my AMD GPU so far; I don't see why NVIDIA or Intel GPUs wouldn't work, but nobody has confirmed it yet.
-- Your own dump of **Resistance: Fall of Man, US disc (BCUS98107), version 1.00**. This is the folder that contains `PS3_GAME`, the same kind of folder RPCS3 uses. Other regions and patched versions are not supported yet.
-- About 25 GB of free disk space: 16 GB for the game files and the rest for the build tools and the build.
+- Your own dump of **Resistance: Fall of Man, US disc (BCUS98107), version 1.00**. This is the folder that contains `PS3_GAME`, the same kind of folder RPCS3 uses. A decrypted `.iso` works too. Other regions and patched versions are not supported yet.
+- About 10 GB of free disk space for the build tools and the build. Your game folder gets used right where it is, so it doesn't need to be copied anywhere (an `.iso` gets unpacked once though, so that's another 16 GB).
 - An internet connection for the setup.
 
 ## Install
 
 1. Go to [**Releases**](https://github.com/Psyykosis/Resistance-Fall-of-Man-Recomp/releases/latest) (it's on the right side of this page) and download the **`ResistancePort-...zip`** under Assets. Not the "Source code" ones, those are just GitHub's automatic copies. Unzip it somewhere with no spaces in the path, like `C:\Games`, and you'll get a `ResistancePort` folder.
-2. Double-click **`Setup.bat`**. It will:
-   - install the free build tools if they're missing (it needs Visual Studio 2022 Build Tools, LLVM, CMake, Ninja, and Python), using `winget`;
-   - ask you to pick your game folder, then copy it into the port folder (or move it, if it's on the same drive);
-   - decrypt the game's two program files, using the application keys from RPCS3's public source code;
-   - generate the game code from your copy and build the game.
+2. Double-click **`Setup.bat`**. A setup window opens:
+   - it'll try to find your game on its own (if RPCS3 already has it, or it's sitting next to the port folder). If it doesn't, click **Pick game folder** and pick your dump (the folder with `PS3_GAME` in it), or **Pick .iso file**;
+   - press **Start setup**. It installs the free build tools if you don't have them (Visual Studio 2022 Build Tools, LLVM, CMake, Ninja and Python, through `winget`, so Windows might ask for permission a couple times), decrypts the game's two program files with the keys from RPCS3's public source code, generates the game code from your copy and builds it;
+   - there's a progress bar for the build and a time estimate based on your CPU. The first time is usually 20-60 minutes plus the tool installs. If something goes wrong it tells you what, and **Show details** has the full log;
+   - when it's done press **Play**.
 
-   The first run takes a while: tool installs plus a 20–60 minute build.
-3. Play with **`Launcher.exe`**. It has the settings (display mode, resolution, frame rate, anti-aliasing, FOV, mouse sensitivity) and the key bindings.
+3. After that just use **`Launcher.exe`**. It has the settings (display mode, resolution, frame rate, anti-aliasing, FOV, mouse sensitivity) and the key bindings.
 
 **Updating:** when there's a new release, download its zip and unzip it over your old `ResistancePort` folder (say yes to replacing files), then run `Setup.bat` again. Your game files, saves and settings stay, and it skips everything that's already done, so it's mostly just the rebuild. Other than that you can just use the launcher.
 
