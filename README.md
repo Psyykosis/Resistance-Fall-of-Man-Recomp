@@ -17,7 +17,7 @@ A static recompilation of the PS3 game *Resistance: Fall of Man* into a native W
 
 ## Install
 
-1. Download this repository: Click on Code at the top, then Download ZIP, then unzip it somewhere with no spaces in the path or folder name, for example `C:\Games\ResistancePort`.
+1. Go to [**Releases**](https://github.com/Psyykosis/Resistance-Fall-of-Man-Recomp/releases/latest) (it's on the right side of this page) and download the **`ResistancePort-...zip`** under Assets. Not the "Source code" ones, those are just GitHub's automatic copies. Unzip it somewhere with no spaces in the path, like `C:\Games`, and you'll get a `ResistancePort` folder.
 2. Double-click **`Setup.bat`**. It will:
    - install the free build tools if they're missing (it needs Visual Studio 2022 Build Tools, LLVM, CMake, Ninja, and Python), using `winget`;
    - ask you to pick your game folder, then copy it into the port folder (or move it, if it's on the same drive);
@@ -27,7 +27,7 @@ A static recompilation of the PS3 game *Resistance: Fall of Man* into a native W
    The first run takes a while: tool installs plus a 20–60 minute build.
 3. Play with **`Launcher.exe`**. It has the settings (display mode, resolution, frame rate, anti-aliasing, FOV, mouse sensitivity) and the key bindings.
 
-You only need to run Setup again after downloading a newer version of the port, for example when I update it, other than that you can just use the launcher.
+**Updating:** when there's a new release, download its zip and unzip it over your old `ResistancePort` folder (say yes to replacing files), then run `Setup.bat` again. Your game files, saves and settings stay, and it skips everything that's already done, so it's mostly just the rebuild. Other than that you can just use the launcher.
 
 **First launch:** the game shows its own one-time "initial setup" screens. The first time you load into a level for example York, the world will render black for maybe 20 seconds or so while the graphics shaders are loading; after that first time, levels should load normally.
 
