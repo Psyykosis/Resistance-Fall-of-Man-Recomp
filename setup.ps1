@@ -613,7 +613,7 @@ function Handle-Line([string]$line) {
                 $bar.Value = [int](240 + 760 * [Math]::Min(1.0, $frac))
                 $what = if ($script:buildPart -eq 0) { 'front end' } else { 'game' }
                 $lblStatus.ForeColor = $cDim
-                $lblStatus.Text = "Building the $what: $([int]$a) of $([int]$b) files ($([int](100 * $frac))% of the build)"
+                $lblStatus.Text = "Building the ${what}: $([int]$a) of $([int]$b) files ($([int](100 * $frac))% of the build)"
             }
             return
         }

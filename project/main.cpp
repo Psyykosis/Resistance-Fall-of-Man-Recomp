@@ -304,8 +304,43 @@ static DWORD WINAPI frame_clock(LPVOID)
  * <root>/PS3_GAME/USRDIR/EBOOT.elf -> <root>. $PS3_VFS_ROOT overrides. */
 static char s_vfs_root[1024];
 
+/* v194: Setup leaves the player's game folder where it is and writes its path
+ * to <port>\gamepath.txt. Read it here rather than in run.bat: cmd would
+ * decode the file in the console code page and mangle accented folder names.
+ * The disc is read in place; everything the game writes (/dev_hdd0, /dev_hdd1)
+ * goes in <port>\hdd0 and hdd1, never into the player's copy. An explicit
+ * PS3_VFS_ROOT (run.bat for old installs that copied the game into gamefiles\,
+ * or a dev setup) wins. */
+static void apply_gamepath(void)
+{
+#ifdef _WIN32
+    const char* env = getenv("PS3_VFS_ROOT");
+    if (env && *env) return;
+    char root[MAX_PATH]; DWORD n = GetModuleFileNameA(NULL, root, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    for (int i = 0; i < 2; i++) { char* s = strrchr(root, '\\'); if (s) *s = 0; }   /* <port>\build\x.exe -> <port> */
+    char file[MAX_PATH + 32]; snprintf(file, sizeof file, "%s\\gamepath.txt", root);
+    FILE* f = fopen(file, "rb");
+    if (!f) return;
+    char line[1024] = {0};
+    size_t got = fread(line, 1, sizeof line - 1, f); fclose(f);
+    line[got] = 0;
+    if (got >= 3 && (unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF)
+        memmove(line, line + 3, got - 2);                     /* tolerate a UTF-8 BOM */
+    char* e = line + strcspn(line, "\r\n"); *e = 0;
+    while (e > line && (e[-1] == ' ' || e[-1] == '\\' || e[-1] == '/')) *--e = 0;
+    if (!line[0]) return;
+    char v[1200];
+    snprintf(v, sizeof v, "PS3_VFS_ROOT=%s", line); _putenv(v);
+    if (!getenv("PS3_HDD0_ROOT")) { snprintf(v, sizeof v, "PS3_HDD0_ROOT=%s\\hdd0", root); _putenv(v); }
+    if (!getenv("PS3_HDD1_ROOT")) { snprintf(v, sizeof v, "PS3_HDD1_ROOT=%s\\hdd1", root); _putenv(v); }
+    printf("[boot] game folder from gamepath.txt: %s (hard drive: %s\\hdd0)\n", line, root);
+#endif
+}
+
 static void derive_vfs_root(const char* eboot)
 {
+    apply_gamepath();
     const char* env = getenv("PS3_VFS_ROOT");
     if (env && *env) { ppu_vfs_root = env; return; }
 

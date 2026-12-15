@@ -4,6 +4,9 @@
 # Usage: make_icon.ps1 <PS3_GAME folder> <output .ico>
 param([string]$GameDir, [string]$Out)
 $ErrorActionPreference = 'Stop'
+# Setup's gamepath.txt (the game folder, used where it is) wins over the folder passed in
+$gp = Join-Path (Split-Path -Parent $PSScriptRoot) 'gamepath.txt'
+if (Test-Path -LiteralPath $gp) { $g = (Get-Content -LiteralPath $gp -TotalCount 1); if ($g) { $GameDir = Join-Path $g.Trim() 'PS3_GAME' } }
 Add-Type -AssemblyName System.Drawing
 $src = Join-Path $GameDir 'PIC1.PNG'
 if (-not (Test-Path $src)) { Write-Host "make_icon: no $src"; exit 1 }
