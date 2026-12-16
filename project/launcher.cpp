@@ -20,7 +20,6 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
-#include <shlobj.h>
 #include <dwmapi.h>
 #include <algorithm>
 #include <string>
@@ -120,23 +119,6 @@ static std::string g_update_tag;            // newer release's tag, set before W
 static bool g_update_avail = false;
 static int g_update_state = 0;           // 0 no check (dev folder), 1 checking, 2 up to date, 3 could not check
 static const UINT WM_APP_UPDATE = WM_APP + 1;
-
-// Explorer caches .exe icons and kept showing the old one after a rebuild gave
-// the launcher a new icon. The first start of a newly built Launcher.exe tells
-// the shell to refresh its icons (build\\icon_refreshed remembers which build).
-static void refresh_icon_once()
-{
-    char exe[MAX_PATH]; if (!GetModuleFileNameA(NULL, exe, MAX_PATH)) return;
-    WIN32_FILE_ATTRIBUTE_DATA a; if (!GetFileAttributesExA(exe, GetFileExInfoStandard, &a)) return;
-    char stamp[64]; snprintf(stamp, sizeof stamp, "%lu-%lu", a.ftLastWriteTime.dwHighDateTime, a.ftLastWriteTime.dwLowDateTime);
-    const std::string mf = path_of("build\\icon_refreshed");
-    char old[64] = {0};
-    if (FILE* f = fopen(mf.c_str(), "r")) { if (!fgets(old, sizeof old, f)) old[0] = 0; fclose(f); }
-    if (!strcmp(old, stamp)) return;
-    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHA, exe, NULL);
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
-    if (FILE* f = fopen(mf.c_str(), "w")) { fputs(stamp, f); fclose(f); }
-}
 
 static void read_version()
 {
@@ -1399,7 +1381,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int show)
         g_update_state = 1;
         HANDLE t = CreateThread(NULL, 0, update_check_thread, NULL, 0, NULL); if (t) CloseHandle(t); else g_update_state = 3;
     }
-    refresh_icon_once();
 
     MSG m;
     while (GetMessageA(&m, NULL, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageA(&m); }
