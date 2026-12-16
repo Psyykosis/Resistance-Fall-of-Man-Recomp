@@ -475,6 +475,7 @@ try {
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int pid);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
 '@ -ErrorAction Stop
     [void][RfomSetup.Native]::SetProcessDPIAware()
 } catch {}
@@ -487,6 +488,57 @@ namespace RfomSetup {
         public static void Attach(System.Diagnostics.Process p, System.Collections.Concurrent.ConcurrentQueue<string> q) {
             p.OutputDataReceived += delegate(object s, System.Diagnostics.DataReceivedEventArgs e) { if (e.Data != null) q.Enqueue(e.Data); };
             p.ErrorDataReceived  += delegate(object s, System.Diagnostics.DataReceivedEventArgs e) { if (e.Data != null) q.Enqueue(e.Data); };
+        }
+    }
+    // The normal Windows "Select folder" dialog (the Explorer-style one, where
+    // you click a folder and press Select Folder). .NET Framework only has the
+    // old tree dialog, so this talks to the shell's file dialog directly.
+    [System.Runtime.InteropServices.ComImport, System.Runtime.InteropServices.Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+    class FileOpenDialogCo { }
+    [System.Runtime.InteropServices.ComImport, System.Runtime.InteropServices.Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"),
+     System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellItem {
+        void BindToHandler(System.IntPtr pbc, ref System.Guid bhid, ref System.Guid riid, out System.IntPtr ppv);
+        void GetParent(out IShellItem ppsi);
+        void GetDisplayName(uint sigdn, [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] out string name);
+        void GetAttributes(uint mask, out uint attrs);
+        void Compare(IShellItem psi, uint hint, out int order);
+    }
+    [System.Runtime.InteropServices.ComImport, System.Runtime.InteropServices.Guid("42f85136-db7e-439c-85f1-e4075d135fc8"),
+     System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)]
+    interface IFileDialog {
+        [System.Runtime.InteropServices.PreserveSig] int Show(System.IntPtr parent);
+        void SetFileTypes(uint c, System.IntPtr specs);
+        void SetFileTypeIndex(uint i);
+        void GetFileTypeIndex(out uint i);
+        void Advise(System.IntPtr sink, out uint cookie);
+        void Unadvise(uint cookie);
+        void SetOptions(uint fos);
+        void GetOptions(out uint fos);
+        void SetDefaultFolder(IShellItem psi);
+        void SetFolder(IShellItem psi);
+        void GetFolder(out IShellItem psi);
+        void GetCurrentSelection(out IShellItem psi);
+        void SetFileName([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string name);
+        void GetFileName([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] out string name);
+        void SetTitle([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string title);
+        void SetOkButtonLabel([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string text);
+        void SetFileNameLabel([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string label);
+        void GetResult(out IShellItem psi);
+    }
+    public static class FolderPicker {
+        // null when cancelled or when the dialog isn't available
+        public static string Pick(System.IntPtr owner, string title) {
+            try {
+                IFileDialog d = (IFileDialog)new FileOpenDialogCo();
+                uint o; d.GetOptions(out o);
+                d.SetOptions(o | 0x20 | 0x40);   // FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM
+                d.SetTitle(title);
+                if (d.Show(owner) != 0) return null;
+                IShellItem it; d.GetResult(out it);
+                string path; it.GetDisplayName(0x80058000, out path);   // SIGDN_FILESYSPATH
+                return path;
+            } catch { return null; }
         }
     }
 }
@@ -552,7 +604,7 @@ $form.Controls.Add((New-Label ("This builds the game on your PC from your own co
 $form.Controls.Add((New-Label 'YOUR COPY OF THE GAME' 24 112 400 22 $fBold $cDim))
 $lblGame = New-Label 'Looking for your game...' 24 136 712 22 $fBody $cText
 $lblGameNote = New-Label '' 24 158 712 40 $fBody $cDim
-$btnPick = New-Button 'Pick your game (folder or .iso)...' 24 200 290
+$btnPick = New-Button 'Pick your game folder...' 24 200 220
 $form.Controls.AddRange(@($lblGame, $lblGameNote, $btnPick))
 
 # --- steps
@@ -606,7 +658,7 @@ function Set-Game($r) {
     } else {
         $lblGame.ForeColor = if ($r) { $cBad } else { $cText }
         $lblGame.Text = if ($r) { $r.Why } else { 'Not found yet - pick your game folder or .iso below.' }
-        $lblGameNote.Text = "The folder of your Resistance: Fall of Man disc dump ($TitleId, US), the one with PS3_GAME in it - the same kind RPCS3 uses. A decrypted .iso works too."
+        $lblGameNote.Text = "Pick the folder your Resistance: Fall of Man ($TitleId, US) game is in - the same kind RPCS3 uses. If you have a decrypted .iso, pick the folder the .iso is in."
     }
     $btnStart.Enabled = [bool]$script:game -and -not $script:proc
     Set-GameIcon $r
@@ -638,21 +690,20 @@ function Add-Log([string]$line) {
     if ($log.Visible) { $log.AppendText($line + "`r`n") }
 }
 
-# One picker for both: click an .iso, or open the game's folder and press Open.
-# (A file dialog that also takes folders: it doesn't insist the name exists, and
-# a placeholder name stands for "this folder".)
-$PickHere = 'Use this folder'
+# Pick the folder the game is in: the dump folder (or any folder around it, or
+# PS3_GAME / USRDIR), or the folder an .iso is sitting in. Resolve-GameSource
+# finds the game inside it either way.
 $btnPick.Add_Click({
     if ($script:proc) { return }
-    $d = New-Object System.Windows.Forms.OpenFileDialog
-    $d.Title = 'Pick your game: click the .iso, or open the game folder and press Open'
-    $d.Filter = 'Your game (folder or .iso)|*.iso;PS3_DISC.SFB;EBOOT.BIN;PARAM.SFO|All files|*.*'
-    $d.CheckFileExists = $false; $d.CheckPathExists = $true; $d.ValidateNames = $false
-    $d.FileName = $PickHere
-    if ($d.ShowDialog($form) -ne 'OK') { return }
-    $p = $d.FileName
-    if ((Split-Path -Leaf $p) -eq $PickHere -or -not (Test-Path -LiteralPath $p)) { $p = Split-Path -Parent $p }
-    Set-Game (Resolve-GameSource $p)
+    $p = [RfomSetup.FolderPicker]::Pick($form.Handle, 'Pick the folder your game is in (or the folder your .iso is in)')
+    if ($p -eq $null) {
+        # fallback: the old Windows folder tree
+        $d = New-Object System.Windows.Forms.FolderBrowserDialog
+        $d.Description = 'Pick the folder your game is in (or the folder your .iso is in)'
+        if ($d.ShowDialog($form) -ne 'OK') { return }
+        $p = $d.SelectedPath
+    }
+    if ($p) { Set-Game (Resolve-GameSource $p) }
 })
 $btnLogs.Add_Click({ Start-Process explorer.exe (Join-Path $Port 'logs') })
 $btnDetails.Add_Click({
@@ -724,8 +775,11 @@ function Handle-Line([string]$line) {
         # the new files are in place, this script included: start the new setup,
         # which goes straight on to rebuild what changed
         try { [void][RfomSetup.Native]::AllowSetForegroundWindow(-1) } catch {}   # ASFW_ANY: the new window may come to the front
-        Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -WindowStyle Hidden `
-            -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`" -AutoStart" -WorkingDirectory $Port
+        # NOT Start-Process -WindowStyle Hidden: Windows applies that to the first window the
+        # new process shows, which is the setup window itself, so it ran invisibly.
+        # -WindowStyle Hidden as a PowerShell argument only hides PowerShell's own console.
+        Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+            -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`" -AutoStart" -WorkingDirectory $Port
         $script:finished = $true; $script:proc = $null
         $form.Close()
         return
@@ -837,7 +891,10 @@ $form.Add_FormClosing({
 $form.Add_Shown({
     # dark title bar on Windows 10 20H1+ / 11
     try { $one = 1; [void][RfomSetup.Native]::DwmSetWindowAttribute($form.Handle, 20, [ref]$one, 4) } catch {}
-    # started from another program (the launcher's Update, or after an update): come to the front
+    # Started from another program (the launcher's Update, or after an update): come to the front.
+    # An older setup restarted us with a "hidden" start, which Windows applies to this window's
+    # first show; showing it again here undoes that.
+    try { [void][RfomSetup.Native]::ShowWindow($form.Handle, 5) } catch {}   # SW_SHOW
     $form.TopMost = $true; $form.Activate(); $form.TopMost = $false
     $form.Refresh()
     $r = Get-CurrentGame
