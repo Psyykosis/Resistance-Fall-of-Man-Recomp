@@ -20,6 +20,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <dwmapi.h>
 #include <algorithm>
 #include <string>
@@ -117,7 +118,25 @@ static const char* REPO = "Psyykosis/Resistance-Fall-of-Man-Recomp";
 static std::string g_version;               // this copy's, "" for a dev folder (no check)
 static std::string g_update_tag;            // newer release's tag, set before WM_APP_UPDATE
 static bool g_update_avail = false;
+static int g_update_state = 0;           // 0 no check (dev folder), 1 checking, 2 up to date, 3 could not check
 static const UINT WM_APP_UPDATE = WM_APP + 1;
+
+// Explorer caches .exe icons and kept showing the old one after a rebuild gave
+// the launcher a new icon. The first start of a newly built Launcher.exe tells
+// the shell to refresh its icons (build\\icon_refreshed remembers which build).
+static void refresh_icon_once()
+{
+    char exe[MAX_PATH]; if (!GetModuleFileNameA(NULL, exe, MAX_PATH)) return;
+    WIN32_FILE_ATTRIBUTE_DATA a; if (!GetFileAttributesExA(exe, GetFileExInfoStandard, &a)) return;
+    char stamp[64]; snprintf(stamp, sizeof stamp, "%lu-%lu", a.ftLastWriteTime.dwHighDateTime, a.ftLastWriteTime.dwLowDateTime);
+    const std::string mf = path_of("build\\icon_refreshed");
+    char old[64] = {0};
+    if (FILE* f = fopen(mf.c_str(), "r")) { if (!fgets(old, sizeof old, f)) old[0] = 0; fclose(f); }
+    if (!strcmp(old, stamp)) return;
+    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHA, exe, NULL);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+    if (FILE* f = fopen(mf.c_str(), "w")) { fputs(stamp, f); fclose(f); }
+}
 
 static void read_version()
 {
@@ -184,15 +203,12 @@ static DWORD WINAPI update_check_thread(void*)
     path += L"/releases/latest";
     const std::string js = https_get(L"api.github.com", path);
     const size_t k = js.find("\"tag_name\"");
-    if (k == std::string::npos) return 0;
-    const size_t q1 = js.find('"', js.find(':', k) + 1);
-    const size_t q2 = q1 == std::string::npos ? q1 : js.find('"', q1 + 1);
-    if (q2 == std::string::npos) return 0;
+    size_t q1 = std::string::npos, q2 = std::string::npos;
+    if (k != std::string::npos) { q1 = js.find('"', js.find(':', k) + 1); if (q1 != std::string::npos) q2 = js.find('"', q1 + 1); }
+    if (q2 == std::string::npos) { if (g_hw) PostMessageA(g_hw, WM_APP_UPDATE, 3, 0); return 0; }
     const std::string tag = js.substr(q1 + 1, q2 - q1 - 1);
-    if (ver_newer(tag, g_version)) {
-        g_update_tag = tag;
-        if (g_hw) PostMessageA(g_hw, WM_APP_UPDATE, 0, 0);
-    }
+    if (ver_newer(tag, g_version)) { g_update_tag = tag; if (g_hw) PostMessageA(g_hw, WM_APP_UPDATE, 4, 0); }
+    else if (g_hw) PostMessageA(g_hw, WM_APP_UPDATE, 2, 0);
     return 0;
 }
 
@@ -1001,8 +1017,17 @@ static void paint(HDC hdc)
             } else text(g, L"RESISTANCE", f_title, C_TEXT, RectF(SF(24), SF(34), SF(SIDEBAR - 30), SF(44)));
         }
         text(g, L"FALL OF MAN", f_sub, C_ACCENT, RectF(SF(26), SF(76), SF(SIDEBAR - 30), SF(20)), AL_L, true);
-        text(g, g_version.empty() ? std::wstring(L"PC port \x00B7 work in progress") : L"PC port \x00B7 v" + W(g_version),
-             f_tiny, C_FAINT, RectF(SF(26), SF(98), SF(SIDEBAR - 30), SF(18)));
+        {   // version and update status ("up to date" once GitHub has been asked)
+            std::wstring vs = L"PC port \x00B7 work in progress";
+            if (!g_version.empty()) {
+                vs = L"v" + W(g_version);
+                if (g_update_state == 1) vs += L" \x00B7 checking for updates...";
+                else if (g_update_state == 2) vs += L" \x00B7 up to date";
+                else if (g_update_state == 3) vs += L" \x00B7 couldn't check for updates";
+                else if (g_update_state == 4) vs += L" \x00B7 update available";
+            }
+            text(g, vs, f_tiny, g_update_state == 4 ? C_ACCENT : C_FAINT, RectF(SF(26), SF(98), SF(SIDEBAR - 30), SF(18)));
+        }
         for (int i = 0; i < (int)g_w.size(); i++) {
             const Widget& w = g_w[i];
             if (w.t == W_NAV) {
@@ -1235,7 +1260,10 @@ static LRESULT CALLBACK wndproc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
         SetWindowPos(hw, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         invalidate(); return 0; }
     case WM_TIMER: KillTimer(hw, 1); g_toast.clear(); invalidate(); return 0;
-    case WM_APP_UPDATE: g_update_avail = true; invalidate(); return 0;
+    case WM_APP_UPDATE:
+        g_update_state = (int)wp;
+        if (wp == 4) { g_update_avail = true; layout(); }
+        invalidate(); return 0;
     case WM_MOUSEMOVE: {
         const float x = (float)GET_X_LPARAM(lp), y = (float)GET_Y_LPARAM(lp);
         TRACKMOUSEEVENT tme = { sizeof tme, TME_LEAVE, hw, 0 }; TrackMouseEvent(&tme);
@@ -1367,7 +1395,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int show)
     if (cmd && strstr(cmd, "--scroll ")) g_scroll[g_page] = (float)atof(strstr(cmd, "--scroll ") + 9);
     ShowWindow(g_hw, show);
     UpdateWindow(g_hw);
-    if (!g_version.empty()) { HANDLE t = CreateThread(NULL, 0, update_check_thread, NULL, 0, NULL); if (t) CloseHandle(t); }
+    if (!g_version.empty()) {
+        g_update_state = 1;
+        HANDLE t = CreateThread(NULL, 0, update_check_thread, NULL, 0, NULL); if (t) CloseHandle(t); else g_update_state = 3;
+    }
+    refresh_icon_once();
 
     MSG m;
     while (GetMessageA(&m, NULL, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageA(&m); }
