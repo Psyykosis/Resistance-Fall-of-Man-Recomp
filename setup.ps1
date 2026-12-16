@@ -166,7 +166,7 @@ function Run-Setup {
     try { Start-Transcript -Path (Join-Path $Port 'logs\setup.log') -Force | Out-Null } catch {}
 
     function Step($n, $t) { Write-Host ""; if ($Worker) { Write-Host "@@STEP $n" }; Write-Host "== $n/5  $t" -ForegroundColor Cyan }
-    function Info($t) { Write-Host "   $t" }
+    function Info($t) { if ($Worker) { Write-Host "@@INFO $t" } else { Write-Host "   $t" } }
     function Fail($t) {
         Write-Host ""
         if ($Worker) { Write-Host "@@FAIL $t"; try { Stop-Transcript | Out-Null } catch {}; exit 1 }
@@ -423,7 +423,7 @@ $fTitle = New-Object System.Drawing.Font('Segoe UI Semibold', 16)
 $fMono  = New-Object System.Drawing.Font('Consolas', 9)
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'Resistance: Fall of Man - PC port setup'
+$form.Text = 'Resistance: Fall of Man - PC port setup by Psyykosis'
 $form.AutoScaleMode = 'None'
 $form.ClientSize = New-Object System.Drawing.Size((px 760), (px 600))
 $form.FormBorderStyle = 'FixedSingle'; $form.MaximizeBox = $false
@@ -458,9 +458,8 @@ $form.Controls.Add((New-Label ("This builds the game on your PC from your own co
 $form.Controls.Add((New-Label 'YOUR COPY OF THE GAME' 24 112 400 22 $fBold $cDim))
 $lblGame = New-Label 'Looking for your game...' 24 136 712 22 $fBody $cText
 $lblGameNote = New-Label '' 24 158 712 40 $fBody $cDim
-$btnFolder = New-Button 'Pick game folder...' 24 200 180
-$btnIso = New-Button 'Pick .iso file...' 214 200 150
-$form.Controls.AddRange(@($lblGame, $lblGameNote, $btnFolder, $btnIso))
+$btnPick = New-Button 'Pick your game (folder or .iso)...' 24 200 290
+$form.Controls.AddRange(@($lblGame, $lblGameNote, $btnPick))
 
 # --- steps
 $form.Controls.Add((New-Label 'STEPS' 24 254 400 22 $fBold $cDim))
@@ -516,6 +515,20 @@ function Set-Game($r) {
         $lblGameNote.Text = "The folder of your Resistance: Fall of Man disc dump ($TitleId, US), the one with PS3_GAME in it - the same kind RPCS3 uses. A decrypted .iso works too."
     }
     $btnStart.Enabled = [bool]$script:game -and -not $script:proc
+    Set-GameIcon $r
+}
+
+# The window icon: the game's own PS3 logo, made from the player's copy as soon
+# as it is found (the same icon the build gives the launcher and the game).
+function Set-GameIcon($r) {
+    if (-not $r -or -not $r.Ok -or $r.Kind -eq 'iso') { return }
+    $ps3game = Join-Path $r.Root 'PS3_GAME'
+    $out = Join-Path $Port 'build\launcher_game.ico'
+    try {
+        New-Item -ItemType Directory -Force -Path (Join-Path $Port 'build') | Out-Null
+        & (Join-Path $Port 'tools\make_icon.ps1') $ps3game $out | Out-Null
+        if (Test-Path -LiteralPath $out) { $form.Icon = New-Object System.Drawing.Icon($out) }
+    } catch {}
 }
 
 function Set-StepState($i, $st) {
@@ -531,15 +544,21 @@ function Add-Log([string]$line) {
     if ($log.Visible) { $log.AppendText($line + "`r`n") }
 }
 
-$btnFolder.Add_Click({
-    $d = New-Object System.Windows.Forms.FolderBrowserDialog
-    $d.Description = 'Pick your Resistance: Fall of Man disc dump (the folder with PS3_GAME in it)'
-    if ($d.ShowDialog($form) -eq 'OK') { Set-Game (Resolve-GameSource $d.SelectedPath) }
-})
-$btnIso.Add_Click({
+# One picker for both: click an .iso, or open the game's folder and press Open.
+# (A file dialog that also takes folders: it doesn't insist the name exists, and
+# a placeholder name stands for "this folder".)
+$PickHere = 'Use this folder'
+$btnPick.Add_Click({
+    if ($script:proc) { return }
     $d = New-Object System.Windows.Forms.OpenFileDialog
-    $d.Filter = 'Disc images (*.iso)|*.iso'; $d.Title = 'Pick your Resistance: Fall of Man .iso (decrypted)'
-    if ($d.ShowDialog($form) -eq 'OK') { Set-Game (Resolve-GameSource $d.FileName) }
+    $d.Title = 'Pick your game: click the .iso, or open the game folder and press Open'
+    $d.Filter = 'Your game (folder or .iso)|*.iso;PS3_DISC.SFB;EBOOT.BIN;PARAM.SFO|All files|*.*'
+    $d.CheckFileExists = $false; $d.CheckPathExists = $true; $d.ValidateNames = $false
+    $d.FileName = $PickHere
+    if ($d.ShowDialog($form) -ne 'OK') { return }
+    $p = $d.FileName
+    if ((Split-Path -Leaf $p) -eq $PickHere -or -not (Test-Path -LiteralPath $p)) { $p = Split-Path -Parent $p }
+    Set-Game (Resolve-GameSource $p)
 })
 $btnLogs.Add_Click({ Start-Process explorer.exe (Join-Path $Port 'logs') })
 $btnDetails.Add_Click({
@@ -557,7 +576,7 @@ $btnDetails.Add_Click({
 })
 
 function Start-Worker {
-    $script:failed = $false; $script:finished = $false; $script:cur = 0; $script:buildPart = 0
+    $script:failed = $false; $script:finished = $false; $script:cur = 0; $script:buildPart = -1
     for ($i = 0; $i -lt 5; $i++) { Set-StepState $i 0 }
     $bar.Value = 0; $lblStatus.ForeColor = $cDim; $lblStatus.Text = 'Starting...'
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -576,7 +595,8 @@ function Start-Worker {
     [RfomSetup.Pump]::Attach($p, $script:queue)
     [void]$p.Start(); $p.BeginOutputReadLine(); $p.BeginErrorReadLine()
     $script:proc = $p
-    $btnStart.Enabled = $false; $btnFolder.Enabled = $false; $btnIso.Enabled = $false
+    # not Enabled=false: disabled flat buttons draw near-black text on the dark background
+    $btnStart.Enabled = $false; $btnPick.ForeColor = $cDim; $btnPick.Cursor = [System.Windows.Forms.Cursors]::Default
     $btnStart.Text = 'Working...'
 }
 
@@ -586,6 +606,11 @@ function Handle-Line([string]$line) {
         for ($i = 0; $i -lt $n; $i++) { if ($stepState[$i] -ne 2) { Set-StepState $i 2 } }
         Set-StepState $n 1; $script:cur = $n
         $bar.Value = [Math]::Min(1000, $n * 60)
+        return
+    }
+    if ($line -match '^@@INFO (.*)') {
+        Add-Log ('   ' + $Matches[1])
+        if ($script:cur -ne 4 -or $script:buildPart -lt 0) { $lblStatus.ForeColor = $cDim; $lblStatus.Text = $Matches[1] }
         return
     }
     if ($line -match '^@@FAIL (.*)') {
@@ -609,17 +634,16 @@ function Handle-Line([string]$line) {
             $a = [double]$Matches[1]; $b = [double]$Matches[2]
             if ($b -gt 0) {
                 # front end ~45% of the build time, game ~55%; the step itself starts at 24%
-                $frac = if ($script:buildPart -eq 0) { 0.45 * $a / $b } else { 0.45 + 0.55 * $a / $b }
+                $frac = if ($script:buildPart -le 0) { 0.45 * $a / $b } else { 0.45 + 0.55 * $a / $b }
                 $bar.Value = [int](240 + 760 * [Math]::Min(1.0, $frac))
-                $what = if ($script:buildPart -eq 0) { 'front end' } else { 'game' }
+                $what = if ($script:buildPart -le 0) { 'front end' } else { 'game' }
                 $lblStatus.ForeColor = $cDim
                 $lblStatus.Text = "Building the ${what}: $([int]$a) of $([int]$b) files ($([int](100 * $frac))% of the build)"
             }
             return
         }
     }
-    $t = $line.Trim()
-    if ($t -and $line.StartsWith('   ') -and -not $t.StartsWith('[')) { $lblStatus.ForeColor = $cDim; $lblStatus.Text = $t }
+    # everything else (compiler output, installers) only goes in the details
 }
 
 $timer = New-Object System.Windows.Forms.Timer
@@ -634,7 +658,7 @@ $timer.Add_Tick({
         while ($script:queue.TryDequeue([ref]$line)) { Handle-Line $line }
         $code = $script:proc.ExitCode
         $script:proc = $null
-        $btnFolder.Enabled = $true; $btnIso.Enabled = $true; $btnStart.Enabled = $true
+        $btnPick.ForeColor = $cText; $btnPick.Cursor = [System.Windows.Forms.Cursors]::Hand; $btnStart.Enabled = $true
         if ($script:finished -and $code -eq 0) {
             $btnStart.Text = 'Play'
         } else {

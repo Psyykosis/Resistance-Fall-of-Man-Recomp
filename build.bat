@@ -42,10 +42,10 @@ if errorlevel 1 (echo. & echo BUILD FAILED - see logs\build_game.log & goto fail
 
 echo Building the launcher...
 set "LRES="
-rem Launcher icon: made from your own game files (PS3 background art), never shipped
+rem Launcher icon: made from your own game files (the PS3 logo), never shipped
 set "GDIR=%~dp0gamefiles\PS3_GAME"
 rem (make_icon.ps1 reads gamepath.txt itself when Setup wrote one)
-if not exist build\launcher_game.ico "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File tools\make_icon.ps1 "%GDIR%" build\launcher_game.ico > logs\build_icon.log 2>&1
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File tools\make_icon.ps1 "%GDIR%" build\launcher_game.ico > logs\build_icon.log 2>&1
 set "RCDEF="
 if exist build\launcher_game.ico set "RCDEF=/d RFOM_GAMEICON /i build"
 rc /nologo /i project %RCDEF% /fo build\launcher.res project\launcher.rc > logs\build_launcher_rc.log 2>&1 && set "LRES=build\launcher.res"
