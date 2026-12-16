@@ -620,16 +620,25 @@ static double rfom_lod_scale(void)
     }
     return s;
 }
+/* v201: RFOM_FOV_LODFIX = which of the two the fix puts back.
+ *   2 (default) = only the vertical +0x14. Writing both back made things at
+ *     the sides of a widened view pop in only once they came within the
+ *     game's own 82-degree view (the horizontal +0x10 also feeds a culling
+ *     test); model size on screen, i.e. the LOD, follows the vertical FOV.
+ *   1 = both (v150 .. v200), 0 = off. */
 extern "C" void rfom_fov_lod_fix(uint32_t cam, double f, double aspect)
 {
     if (!cam || !(aspect > 0.1)) return;
+    static int mode = -1;
+    if (mode < 0) { const char* e = getenv("RFOM_FOV_LODFIX"); mode = e ? atoi(e) : 2; }
+    if (mode == 0) return;
     const double sc = rfom_lod_scale();
     if (sc == 1.0 && fabs(rfom_fov_adjust(f) - f) < 1e-9) return;   /* not widened, no extra distance */
     const double d2r = 3.14159265358979323846 / 180.0;
     const double t = tan(f * 0.5 * d2r) / sc;
     const float h = (float)(2.0 * atan(t)), v = (float)(2.0 * atan(t / aspect));
     uint32_t hb, vb; memcpy(&hb, &h, 4); memcpy(&vb, &v, 4);
-    vm_write32(cam + 0x10, hb);
+    if (mode == 1) vm_write32(cam + 0x10, hb);
     vm_write32(cam + 0x14, vb);
 }
 /* Resistance port (v139): the RANDOM STEREO SOUND. The game picks its SCREAM
