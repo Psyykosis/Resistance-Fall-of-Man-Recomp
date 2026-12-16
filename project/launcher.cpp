@@ -60,7 +60,7 @@ struct Setting {
     int sel;
 };
 
-enum { S_DISPLAY, S_WINDOW, S_FPS, S_VSYNC, S_RES, S_FSR, S_ANISO, S_FILTER, S_SHARPEN, S_AIM, S_COUNT };
+enum { S_DISPLAY, S_WINDOW, S_FPS, S_VSYNC, S_RES, S_FSR, S_ANISO, S_FILTER, S_SHARPEN, S_AIM, S_LOD, S_COUNT };
 static std::vector<Setting> g_set = {
     { "display", "Display mode",
       "Borderless fills the screen and lets you Alt+Tab instantly. Windowed uses the window size below. "
@@ -103,6 +103,10 @@ static std::vector<Setting> g_set = {
       "The game's aim assist: your aim slows down over an enemy and gets pulled toward it. Auto turns it off "
       "while you play with keyboard and mouse and keeps it on with a controller.",
       { {"Auto  (off for keyboard & mouse)", "auto"}, {"On  (PS3 original)", "on"}, {"Off", "off"} }, 0 },
+    { "lod", "Detail distance",
+      "How far away models and trees keep their full detail before the game swaps in simpler versions. "
+      "Higher pushes the pop-in further away. Costs some CPU and GPU in big open areas.",
+      { {"Original  (PS3)", "1"}, {"High  (1.5x)", "1.5"}, {"Very high  (2x)", "2"}, {"Ultra  (3x)", "3"} }, 0 },
 };
 
 static char g_dir[MAX_PATH];
@@ -245,6 +249,7 @@ static bool save_settings()
     fprintf(f, "set \"RSX_FSR=%s\"\n", val(S_FSR));
     fprintf(f, "set \"RFOM_FOV=%d\"\n", g_fov);
     fprintf(f, "set \"RFOM_AIM_ASSIST=%s\"\n", val(S_AIM));
+    fprintf(f, "set \"RFOM_LOD_SCALE=%s\"\n", val(S_LOD));
     fclose(f);
     return true;
 }
@@ -675,6 +680,7 @@ static void layout()
             deco(D_H2, RectF(x, y, w, SF(22)), "QUALITY"); y += SF(26);
             layout_setting_row(x, y, w, S_FSR);
             layout_setting_row(x, y, w, S_ANISO);
+            layout_setting_row(x, y, w, S_LOD);
             y += SF(26);
             Widget& b = add(W_BUTTON, RectF(x, y, SF(210), SF(38)), BT_RESET_GFX);
             b.title = "Restore default settings"; b.help = "Puts every Display and Graphics setting back to its default.";

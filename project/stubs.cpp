@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <vector>
 #include <algorithm>
 #include <unordered_map>
@@ -448,10 +449,68 @@ extern "C" double rfom_limit_factor(double f)
     rfom_fps_init();
     return s_rf_mode < 0 ? f : 1.0;
 }
+/* v200: runaway recorder (the LU-P Lynx flew off into the distance and the
+ * on-foot fall guard never saw it). Every frame: the player's position
+ * (player+0x3E80/84/88, x / height / y) into a 10 s ring, with the frame time
+ * and how long ago the on-foot look code last ran (it does not run while
+ * driving, in menus or cutscenes). When the player moves impossibly fast --
+ * over RFOM_RUNAWAY_MPS (default 150 m/s, well above any vehicle or stunt) for
+ * 3 frames in a row -- the last 10 s go to logs\runaway_<n>.txt. Recording
+ * only; nothing in the game is changed. RFOM_RUNAWAY_MPS=0 = off. */
+static volatile uint32_t s_vw_player;
+static volatile ULONGLONG s_vw_look_ms;
+static void runaway_watch(void)
+{
+    static double lim = -1.0;
+    if (lim < 0.0) { const char* e = getenv("RFOM_RUNAWAY_MPS"); lim = e ? atof(e) : 150.0; if (lim < 0.0) lim = 0.0; }
+    const uint32_t pl = s_vw_player;
+    if (lim <= 0.0 || !pl || pl >= 0xF0000000u) return;
+    struct Rec { ULONGLONG ms; float x, z, y; float spd; unsigned look_age; };
+    enum { N = 1024 };
+    static Rec ring[N]; static unsigned head = 0, count = 0;
+    static int fast = 0; static ULONGLONG last_dump = 0; static int dumps = 0;
+    auto rdf = [](uint32_t a) { uint32_t w = vm_read32(a); float f; memcpy(&f, &w, 4); return f; };
+    const ULONGLONG now = GetTickCount64();
+    const float x = rdf(pl + 0x3E80), z = rdf(pl + 0x3E84), y = rdf(pl + 0x3E88);
+    if (!(x == x) || !(y == y) || !(z == z)) return;
+    float spd = 0.0f;
+    if (count) {
+        const Rec& p = ring[(head + N - 1) % N];
+        const double dt = (double)(now - p.ms) / 1000.0;
+        if (dt > 0.0005) {
+            const double dx = x - p.x, dz = z - p.z, dy = y - p.y;
+            spd = (float)(sqrt(dx * dx + dz * dz + dy * dy) / dt);
+        } else spd = p.spd;
+    }
+    const ULONGLONG la = s_vw_look_ms;
+    ring[head] = { now, x, z, y, spd, (unsigned)(la ? (now - la > 999999 ? 999999 : now - la) : 999999) };
+    head = (head + 1) % N; if (count < N) count++;
+    fast = spd > lim ? fast + 1 : 0;
+    /* a checkpoint load or a cutscene cut also moves the player far in one
+     * frame; it does not keep going, so it never makes 3 fast frames */
+    if (fast >= 3 && now - last_dump > 60000 && dumps < 10) {
+        last_dump = now; dumps++;
+        char fn[64]; snprintf(fn, sizeof fn, "logs\\runaway_%d.txt", dumps);
+        if (FILE* f = fopen(fn, "w")) {
+            fprintf(f, "# runaway: player 0x%08X moved over %.0f m/s for 3 frames\n"
+                       "# ms_before_end  x  height  y  speed_m_s  ms_since_on_foot_look_code\n", pl, lim);
+            for (unsigned i = 0; i < count; i++) {
+                const Rec& r = ring[(head + N - count + i) % N];
+                if (now - r.ms > 10000) continue;
+                fprintf(f, "%6llu %10.2f %10.2f %10.2f %9.1f %7u\n", (unsigned long long)(now - r.ms),
+                        (double)r.x, (double)r.z, (double)r.y, (double)r.spd, r.look_age);
+            }
+            fclose(f);
+        }
+        fprintf(stderr, "[runaway] player moving at %.0f m/s (over %.0f): last 10 s of positions saved to %s\n", (double)spd, lim, fn);
+    }
+}
+
 /* The limiter's wait: until `target` timebase ticks have passed since the
  * previous flip's stamp (u64 at last_ea). 0 = run the game's own loop. */
 extern "C" int rfom_frame_wait(uint64_t target, uint32_t last_ea)
 {
+    runaway_watch();   /* v200 */
     rfom_fps_init();
     if (s_rf_mode < 0) return 0;
     const uint64_t last = vm_read64(last_ea);
@@ -545,13 +604,30 @@ extern "C" void rfom_fov_note(uint32_t cam, double f)
  * looked smaller and switched to far LODs (York's hex windows turned into a
  * glowing blue proxy). After the setter runs, put them back to the values the
  * UNwidened FOV gives; the projection and frustum keep the wide view. */
+/* v200: detail distance. RFOM_LOD_SCALE=<1..4> (the launcher's Graphics page):
+ * the LOD choice is given a view that many times narrower, so every model
+ * keeps its higher-detail version that many times farther out (trees and
+ * buildings pop in farther away; models stop dropping to their far versions
+ * when they're only medium-far). 1 = the game's own distances. */
+static double rfom_lod_scale(void)
+{
+    static double s = -1.0;
+    if (s < 0.0) {
+        const char* e = getenv("RFOM_LOD_SCALE");
+        s = e ? atof(e) : 1.0;
+        if (!(s >= 1.0 && s <= 4.0)) s = 1.0;
+        if (s != 1.0) fprintf(stderr, "[lod] detail distance x%.2f\n", s);
+    }
+    return s;
+}
 extern "C" void rfom_fov_lod_fix(uint32_t cam, double f, double aspect)
 {
     if (!cam || !(aspect > 0.1)) return;
-    if (fabs(rfom_fov_adjust(f) - f) < 1e-9) return;   /* not widened */
+    const double sc = rfom_lod_scale();
+    if (sc == 1.0 && fabs(rfom_fov_adjust(f) - f) < 1e-9) return;   /* not widened, no extra distance */
     const double d2r = 3.14159265358979323846 / 180.0;
-    const double t = tan(f * 0.5 * d2r);
-    const float h = (float)(f * d2r), v = (float)(2.0 * atan(t / aspect));
+    const double t = tan(f * 0.5 * d2r) / sc;
+    const float h = (float)(2.0 * atan(t)), v = (float)(2.0 * atan(t / aspect));
     uint32_t hb, vb; memcpy(&hb, &h, 4); memcpy(&vb, &v, 4);
     vm_write32(cam + 0x10, hb);
     vm_write32(cam + 0x14, vb);
@@ -936,6 +1012,7 @@ static void aim_assist_apply(uint32_t player)
 static ULONGLONG s_ml_script_until;   /* v169: scripted camera active until (ms) */
 extern "C" void rfom_mouselook_pre(uint32_t player)
 {
+    if (player) { s_vw_player = player; s_vw_look_ms = GetTickCount64(); }   /* v200 runaway recorder */
     fall_watch(player);   /* v168 */
     { static int en = -1; if (en < 0) { const char* e = getenv("RFOM_AIM_ASSIST_PATCH"); en = e ? atoi(e) : 1; }
       if (en) aim_assist_apply(player); }   /* v199; RFOM_AIM_ASSIST_PATCH=0 = leave the game alone */
