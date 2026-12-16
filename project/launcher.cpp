@@ -60,7 +60,7 @@ struct Setting {
     int sel;
 };
 
-enum { S_DISPLAY, S_WINDOW, S_FPS, S_VSYNC, S_RES, S_FSR, S_ANISO, S_FILTER, S_SHARPEN, S_COUNT };
+enum { S_DISPLAY, S_WINDOW, S_FPS, S_VSYNC, S_RES, S_FSR, S_ANISO, S_FILTER, S_SHARPEN, S_AIM, S_COUNT };
 static std::vector<Setting> g_set = {
     { "display", "Display mode",
       "Borderless fills the screen and lets you Alt+Tab instantly. Windowed uses the window size below. "
@@ -99,6 +99,10 @@ static std::vector<Setting> g_set = {
       "Counteracts the softness of scaling and anti-aliasing. Off when the render resolution matches your "
       "screen and anti-aliasing is off.",
       { {"Off", "0"}, {"Low", "0.25"}, {"Medium", "0.5"}, {"High", "0.8"} }, 1 },
+    { "aimassist", "Aim assist",
+      "The game's aim assist: your aim slows down over an enemy and gets pulled toward it. Auto turns it off "
+      "while you play with keyboard and mouse and keeps it on with a controller.",
+      { {"Auto  (off for keyboard & mouse)", "auto"}, {"On  (PS3 original)", "on"}, {"Off", "off"} }, 0 },
 };
 
 static char g_dir[MAX_PATH];
@@ -240,6 +244,7 @@ static bool save_settings()
     fprintf(f, "set \"RSX_SHARPEN=%s\"\n", val(S_SHARPEN));
     fprintf(f, "set \"RSX_FSR=%s\"\n", val(S_FSR));
     fprintf(f, "set \"RFOM_FOV=%d\"\n", g_fov);
+    fprintf(f, "set \"RFOM_AIM_ASSIST=%s\"\n", val(S_AIM));
     fclose(f);
     return true;
 }
@@ -733,6 +738,7 @@ static void layout()
             Widget& d = add(W_DROP, RectF(x + w - SF(CTLW), y + SF(9), SF(CTLW), SF(ROWH - 18)), DD_MLOOK);
             d.title = row.title; d.help = row.help; y += SF(ROWH);
         }
+        layout_setting_row(x, y, w, S_AIM);
         {
             Widget& row = add(W_ROW, RectF(x - SF(12), y, w + SF(24), SF(ROWH)), -5);
             row.title = "Free the mouse cursor";

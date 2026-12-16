@@ -887,10 +887,58 @@ static DWORD WINAPI ptrace_key_thread(LPVOID) {
                if (k && !kw) InterlockedExchange(&s_ptrace_armed, 1); kw = k; Sleep(20); }
 }
 static int s_ptrace_key_init = (CloseHandle(CreateThread(NULL, 0, ptrace_key_thread, NULL, 0, NULL)), 0);
+/* v199: aim assist setting (GitHub issue #7). RFOM_AIM_ASSIST (the launcher's
+ * Controls page): auto (default) = off with keyboard & mouse, on with a
+ * controller; on = always, as on PS3; off = never.
+ * Byte +0x74 of the player's controller options entry, [[player+0x3E90]+0x1AC0],
+ * switches the game's aim assist: 1 (the game's only default) = on, 0 = off.
+ * Credit to miroslavdanutalexandru-alt, who found it for his version of this port.
+ * - "on" always writes 1: the entry is saved with checkpoints, so restoring an
+ *   older value could bring back a saved 0.
+ * - a scripted sequence (player+0x3F04 == 1) replays input recorded with assist
+ *   on, and the look code picks its turn speed from this byte; with it off the
+ *   recorded turns overshoot (Hale walks into walls), so it is held on there.
+ * - split screen: in auto, only the mouse player's entry (g_rfom_opts_ea, known
+ *   with direct mouse look) is switched off. */
+extern "C" volatile int g_rfom_input_kbm;
+extern "C" volatile uint32_t g_rfom_opts_ea;
+static void aim_assist_apply(uint32_t player)
+{
+    static int mode = -2;   /* -1 auto, 0 off, 1 on */
+    if (mode == -2) {
+        const char* e = getenv("RFOM_AIM_ASSIST");
+        mode = -1;
+        if (e && (!_stricmp(e, "on") || !strcmp(e, "1"))) mode = 1;
+        else if (e && (!_stricmp(e, "off") || !strcmp(e, "0"))) mode = 0;
+        fprintf(stderr, "[aimassist] %s\n", mode < 0 ? "auto (off with keyboard & mouse, on with a controller)" : mode ? "on" : "off");
+    }
+    if (!player || player >= 0xF0000000u) return;
+    const uint32_t ctrl = vm_read32(player + 0x3E90);
+    if (!ctrl || ctrl >= 0xF0000000u) return;
+    const uint32_t opts = vm_read32(ctrl + 0x1AC0);
+    if (!opts || opts >= 0xF0000000u) return;
+    int want;
+    if (vm_read32(player + 0x3F04) == 1) want = 1;            /* scripted sequence: as recorded */
+    else if (mode >= 0) want = mode;
+    else {
+        const int kbm = g_rfom_input_kbm != 0 || GetTickCount64() - g_ml_kbm_ms < 500;
+        const int mine = !g_rfom_opts_ea || g_rfom_opts_ea == opts;
+        want = (kbm && mine) ? 0 : 1;
+    }
+    const uint8_t cur = vm_read8(opts + 0x74);
+    if (cur != (uint8_t)want) {
+        vm_write8(opts + 0x74, (uint8_t)want);
+        static int n = 0;
+        if (n++ < 40) fprintf(stderr, "[aimassist] %s for player 0x%08X\n", want ? "on" : "off", player);
+    }
+}
+
 static ULONGLONG s_ml_script_until;   /* v169: scripted camera active until (ms) */
 extern "C" void rfom_mouselook_pre(uint32_t player)
 {
     fall_watch(player);   /* v168 */
+    { static int en = -1; if (en < 0) { const char* e = getenv("RFOM_AIM_ASSIST_PATCH"); en = e ? atoi(e) : 1; }
+      if (en) aim_assist_apply(player); }   /* v199; RFOM_AIM_ASSIST_PATCH=0 = leave the game alone */
     { static int en = -1; if (en < 0) { const char* e = getenv("RFOM_SCRIPT30"); en = e ? atoi(e) : 1; }
       const int sc = en && player && vm_read8(player + 0x3F07) == 1;
       if (sc != g_rfom_scripted) { g_rfom_scripted = sc; static int n = 0;
