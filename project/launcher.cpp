@@ -120,6 +120,9 @@ static bool g_update_avail = false;
 static int g_update_state = 0;           // 0 no check (dev folder), 1 checking, 2 up to date, 3 could not check
 static const UINT WM_APP_UPDATE = WM_APP + 1;
 
+// Setup writes update_pending.txt when it puts an update in place and removes it once the rebuild is done
+static bool update_pending() { return GetFileAttributesA(path_of("update_pending.txt").c_str()) != INVALID_FILE_ATTRIBUTES; }
+
 static void read_version()
 {
     FILE* f = fopen(path_of("VERSION").c_str(), "r");
@@ -1003,7 +1006,8 @@ static void paint(HDC hdc)
             std::wstring vs = L"PC port \x00B7 work in progress";
             if (!g_version.empty()) {
                 vs = L"v" + W(g_version);
-                if (g_update_state == 1) vs += L" \x00B7 checking for updates...";
+                if (update_pending()) vs += L" \x00B7 update not finished, see Setup";
+                else if (g_update_state == 1) vs += L" \x00B7 checking for updates...";
                 else if (g_update_state == 2) vs += L" \x00B7 up to date";
                 else if (g_update_state == 3) vs += L" \x00B7 couldn't check for updates";
                 else if (g_update_state == 4) vs += L" \x00B7 update available";
@@ -1143,12 +1147,14 @@ static bool launch_game()
 // instead of starting run.bat into an error nobody sees.
 static bool game_built()
 {
+    if (update_pending()) return false;   // an update was put in place but its rebuild hasn't finished
     return GetFileAttributesA(path_of("build\\ResistanceFoM.exe").c_str()) != INVALID_FILE_ATTRIBUTES &&
            GetFileAttributesA(path_of("build_game\\ResistanceFoMGame.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 static bool offer_setup(HWND owner)
 {
-    if (MessageBoxA(owner, "The game isn't built yet (or the last build didn't finish).\n\nOpen Setup now?",
+    if (MessageBoxA(owner, update_pending() ? "An update was downloaded but Setup hasn't finished rebuilding the game yet.\n\nOpen Setup now?"
+                                            : "The game isn't built yet (or the last build didn't finish).\n\nOpen Setup now?",
                     "Resistance: Fall of Man", MB_YESNO | MB_ICONINFORMATION) != IDYES) return false;
     return (INT_PTR)ShellExecuteA(owner, "open", path_of("Setup.bat").c_str(), NULL, g_dir, SW_SHOWMINNOACTIVE) > 32;
 }

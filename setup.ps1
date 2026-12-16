@@ -219,6 +219,7 @@ function Apply-Update {
     if ($LASTEXITCODE -ge 8) { UFail "Copying the update into place failed (robocopy code $LASTEXITCODE). Close the game and the launcher and try again." }
     Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText((Join-Path $Port 'update_pending.txt'), "$($u.Tag)")
     UInfo "Updated to $($u.Tag). Rebuilding what changed next."
     if ($Worker) { Write-Host "@@UPDATED" }
     exit 0
@@ -435,6 +436,7 @@ function Run-Setup {
 
     Write-Host ""
     Write-Host "SETUP COMPLETE. Start the game with Launcher.exe." -ForegroundColor Green
+    Remove-Item -LiteralPath (Join-Path $Port 'update_pending.txt') -Force -ErrorAction SilentlyContinue
     if ($Worker) { Write-Host "@@DONE" }
     try { Stop-Transcript | Out-Null } catch {}
     if (-not $Worker) {
@@ -472,6 +474,7 @@ try {
     Add-Type -Namespace RfomSetup -Name Native -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+[DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int pid);
 '@ -ErrorAction Stop
     [void][RfomSetup.Native]::SetProcessDPIAware()
 } catch {}
@@ -720,6 +723,7 @@ function Handle-Line([string]$line) {
     if ($line -eq '@@UPDATED') {
         # the new files are in place, this script included: start the new setup,
         # which goes straight on to rebuild what changed
+        try { [void][RfomSetup.Native]::AllowSetForegroundWindow(-1) } catch {}   # ASFW_ANY: the new window may come to the front
         Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -WindowStyle Hidden `
             -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`" -AutoStart" -WorkingDirectory $Port
         $script:finished = $true; $script:proc = $null
@@ -833,6 +837,8 @@ $form.Add_FormClosing({
 $form.Add_Shown({
     # dark title bar on Windows 10 20H1+ / 11
     try { $one = 1; [void][RfomSetup.Native]::DwmSetWindowAttribute($form.Handle, 20, [ref]$one, 4) } catch {}
+    # started from another program (the launcher's Update, or after an update): come to the front
+    $form.TopMost = $true; $form.Activate(); $form.TopMost = $false
     $form.Refresh()
     $r = Get-CurrentGame
     if (-not $r) { $r = Find-Rpcs3Game }
