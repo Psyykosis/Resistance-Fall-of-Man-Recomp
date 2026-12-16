@@ -22,6 +22,39 @@ def run(cmd, **kw):
         raise SystemExit('FAILED: ' + ' '.join(cmd[:4]))
     return r.stdout
 
+def same_file(a, b):
+    if not os.path.isfile(b) or os.path.getsize(a) != os.path.getsize(b): return False
+    with open(a, 'rb') as fa, open(b, 'rb') as fb:
+        while True:
+            x = fa.read(1 << 20); y = fb.read(1 << 20)
+            if x != y: return False
+            if not x: return True
+
+def sync_tree(src, dst):
+    """Make dst match src, touching only what changed. Unchanged files keep their
+    timestamps, so after an update the build recompiles just the code that is
+    actually different (wiping and recopying made every file look new and the
+    whole game rebuilt)."""
+    os.makedirs(dst, exist_ok=True)
+    changed = 0
+    for root, dirs, files in os.walk(src):
+        rel = os.path.relpath(root, src)
+        droot = os.path.join(dst, rel) if rel != '.' else dst
+        os.makedirs(droot, exist_ok=True)
+        for f in files:
+            a = os.path.join(root, f); b = os.path.join(droot, f)
+            if not same_file(a, b):
+                shutil.copy2(a, b); changed += 1
+    for root, dirs, files in os.walk(dst, topdown=False):
+        rel = os.path.relpath(root, dst)
+        sroot = os.path.join(src, rel) if rel != '.' else src
+        for f in files:
+            if not os.path.exists(os.path.join(sroot, f)): os.remove(os.path.join(root, f)); changed += 1
+        for d in dirs:
+            if not os.path.exists(os.path.join(sroot, d)) and os.path.isdir(os.path.join(root, d)) and not os.listdir(os.path.join(root, d)):
+                os.rmdir(os.path.join(root, d))
+    return changed
+
 def ppu(port, tk, elf, outdir, name, chunks, post_passes, hooks, work):
     print('[%s] lifting PPU code...' % name, flush=True)
     od = os.path.join(work, name + '_an')
@@ -47,8 +80,7 @@ def ppu(port, tk, elf, outdir, name, chunks, post_passes, hooks, work):
     run([sys.executable, os.path.join(HERE, 'rfom_hooks.py'), 'apply', tmp, hooks])
     shutil.copy(os.path.join(HERE, 'hooks', 'ppu_hle_nids.cpp'), os.path.join(tmp, 'ppu_hle_nids.cpp'))
     dst = os.path.join(port, outdir)
-    if os.path.isdir(dst): shutil.rmtree(dst)
-    shutil.copytree(tmp, dst)
+    print('[%s] %d file(s) changed' % (name, sync_tree(tmp, dst)), flush=True)
 
 def spu_post(f, hooks):
     run([sys.executable, os.path.join(HERE, 'rfom_spu_hooks.py'), 'apply', 'pre', f, hooks])
@@ -76,7 +108,8 @@ def spu(port, tk, eboot, game, work, stage_raw=None):
     env = dict(os.environ, PYTHONPATH=tk)
     run([sys.executable, os.path.join(HERE, 'lift_jobmods_base.py'), '--jobmods', jm, '--out', out, '--register', os.path.join(work, 'jobmods_register.c')], env=env)
     mods = sorted(os.path.basename(d) for d in glob.glob(os.path.join(out, 'jobmod_*')))
-    shutil.copy(os.path.join(work, 'jobmods_register.c'), os.path.join(spudir, 'jobmods_register.c'))
+    if not same_file(os.path.join(work, 'jobmods_register.c'), os.path.join(spudir, 'jobmods_register.c')):
+        shutil.copy(os.path.join(work, 'jobmods_register.c'), os.path.join(spudir, 'jobmods_register.c'))
     # 2. job manager (policy module) and the two raw SPU programs
     spec = json.load(open(os.path.join(HERE, 'rfom_spu_specs.json')))
     for n, s in spec.items():
@@ -101,9 +134,7 @@ def spu(port, tk, eboot, game, work, stage_raw=None):
             if n.startswith('jobmod_'):   # v189: registers stay in locals inside a function
                 run([sys.executable, os.path.join(HERE, 'spu_writeback.py'), f, f])
                 run([sys.executable, os.path.join(HERE, 'spu_group_entry.py'), f, f])   # v191: enter merged groups mid-way
-        dst = os.path.join(spudir, n)
-        if os.path.isdir(dst): shutil.rmtree(dst)
-        shutil.copytree(d, dst)
+        sync_tree(d, os.path.join(spudir, n))
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
