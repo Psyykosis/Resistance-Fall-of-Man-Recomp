@@ -15,14 +15,19 @@
 #
 #   Setup.bat            the setup window
 #   Setup.bat console    the same steps in a console, no window
-#   (setup.ps1 -Worker -GameDir <path> is what the window runs behind the scenes)
+#   Setup.bat update     download the newest release from GitHub, put it in
+#                        place, then run setup again (the launcher's Update button)
+#   (setup.ps1 -Worker -GameDir <path> / -Worker -ApplyUpdate are what the window
+#    runs behind the scenes)
 
-param([switch]$Worker, [switch]$Console, [string]$GameDir = '')
+param([switch]$Worker, [switch]$Console, [string]$GameDir = '', [switch]$Update, [switch]$ApplyUpdate, [switch]$AutoStart)
 
 # 'Continue': tools like python/winget print warnings on stderr, which
 # PowerShell 5 would otherwise turn into a fatal error. Every step checks
 # its own result instead.
 $ErrorActionPreference = 'Continue'
+# GitHub needs TLS 1.2, which Windows PowerShell 5 doesn't always offer by default
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 $ProgressPreference = 'SilentlyContinue'
 $ScriptPath = $MyInvocation.MyCommand.Path
 $Port = Split-Path -Parent $ScriptPath
@@ -34,6 +39,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $Port 'logs') | Out-Null
 $TitleId = 'BCUS98107'
 $Sha1 = @{ 'EBOOT.elf' = 'a33494999e0bc60296bb7ab159d4da420f4e25e5'; 'game.elf' = '45cca7e7ec8e3cec0b9bccc1d204f3cf7159b468' }
 $GamePathFile = Join-Path $Port 'gamepath.txt'
+$Repo = 'Psyykosis/Resistance-Fall-of-Man-Recomp'
 $Legacy = Join-Path $Port 'gamefiles'
 
 # =====================================================================
@@ -157,6 +163,80 @@ function Get-BuildEstimate {
     if ($n -ge 12) { return '20-35 minutes' }
     if ($n -ge 8)  { return '30-45 minutes' }
     return '45-75 minutes'
+}
+
+# =====================================================================
+# Updates (GitHub releases)
+# =====================================================================
+# VERSION holds this copy's release number ("0.96"). Releases are tagged "v0.96"
+# and carry a ResistancePort-v0.96.zip.
+function Get-LocalVersion {
+    $f = Join-Path $Port 'VERSION'
+    if (-not (Test-Path -LiteralPath $f)) { return $null }
+    $t = (Get-Content -LiteralPath $f -TotalCount 1)
+    if ($t) { return $t.Trim() } else { return $null }
+}
+function ConvertTo-Ver([string]$t) {
+    $t = "$t".Trim().TrimStart('v', 'V')
+    try { return [version]($t + $(if ($t -notmatch '\.') { '.0' } else { '' })) } catch { return $null }
+}
+# @{ Tag; Version; Url } of the newest release when it is newer than this copy, else $null
+function Get-UpdateInfo {
+    $cur = ConvertTo-Ver (Get-LocalVersion)
+    if (-not $cur) { return $null }
+    $rel = Invoke-RestMethod -UseBasicParsing -TimeoutSec 15 -Headers @{ 'User-Agent' = 'RFoM-PC-port-setup' } -Uri "https://api.github.com/repos/$Repo/releases/latest"
+    $new = ConvertTo-Ver $rel.tag_name
+    if (-not $new -or $new -le $cur) { return $null }
+    $asset = $rel.assets | Where-Object { $_.name -like 'ResistancePort*.zip' } | Select-Object -First 1
+    if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1 }
+    if (-not $asset) { return $null }
+    return @{ Tag = $rel.tag_name; Version = "$new"; Url = $asset.browser_download_url }
+}
+# Download the newest release and copy it over this folder. Your settings, key
+# bindings, game folder choice, saves, and everything already built stay.
+function Apply-Update {
+    function UInfo($t) { if ($Worker) { Write-Host "@@INFO $t" } else { Write-Host "   $t" } }
+    function UFail($t) { if ($Worker) { Write-Host "@@FAIL $t"; exit 1 } else { Write-Host "UPDATE STOPPED: $t" -ForegroundColor Red; Read-Host "Press Enter to close"; exit 1 } }
+    UInfo "Checking GitHub for the newest version..."
+    $u = $null
+    try { $u = Get-UpdateInfo } catch { UFail "Couldn't reach GitHub to check for updates ($($_.Exception.Message))." }
+    if (-not $u) { UInfo "Already up to date."; if ($Worker) { Write-Host "@@UPDATED" }; exit 0 }
+    $zip = Join-Path $env:TEMP 'rfom_update.zip'
+    $tmp = Join-Path $env:TEMP 'rfom_update'
+    UInfo "Downloading $($u.Tag)..."
+    try { Invoke-WebRequest -UseBasicParsing -Uri $u.Url -OutFile $zip -Headers @{ 'User-Agent' = 'RFoM-PC-port-setup' } }
+    catch { UFail "The download didn't work ($($_.Exception.Message)). Nothing was changed - try again later." }
+    UInfo "Unpacking..."
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+    try { Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force } catch { UFail "The downloaded zip couldn't be opened. Nothing was changed - try again later." }
+    $src = Get-ChildItem -LiteralPath $tmp -Recurse -Depth 2 -Filter 'setup.ps1' -File | Select-Object -First 1
+    if (-not $src) { UFail "The downloaded zip doesn't look like this port. Nothing was changed." }
+    $src = $src.DirectoryName
+    UInfo "Putting $($u.Tag) in place (your settings, key bindings and game stay as they are)..."
+    & robocopy $src $Port /E /NFL /NDL /NJH /NJS /NP /R:2 /W:1 `
+        /XF settings.ini settings.bat controls.txt mouselook.cfg gamepath.txt `
+        /XD gamefiles hdd0 hdd1 logs game build build_game build_regen recompiled recompiled_game gamedata shadercache | Out-Null
+    if ($LASTEXITCODE -ge 8) { UFail "Copying the update into place failed (robocopy code $LASTEXITCODE). Close the game and the launcher and try again." }
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    UInfo "Updated to $($u.Tag). Rebuilding what changed next."
+    if ($Worker) { Write-Host "@@UPDATED" }
+    exit 0
+}
+
+# What the game code is generated from (this port's lifters, hooks and the
+# toolkit's tools). When an update changes any of it, the code is regenerated.
+function Get-RegenStamp {
+    $files = @()
+    $files += Get-ChildItem -LiteralPath (Join-Path $Port 'tools') -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.py', '.json' }
+    $files += Get-ChildItem -LiteralPath (Join-Path $Port 'tools\hooks') -File -Recurse -ErrorAction SilentlyContinue
+    $files += Get-ChildItem -LiteralPath (Join-Path $Port 'ps3recomp\tools') -File -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\__pycache__\\' }
+    $sb = New-Object Text.StringBuilder
+    foreach ($f in ($files | Sort-Object FullName)) {
+        [void]$sb.Append($f.FullName.Substring($Port.Length)).Append('=').Append((Get-FileHash -Algorithm SHA1 -LiteralPath $f.FullName).Hash).Append(';')
+    }
+    $sha = [Security.Cryptography.SHA1]::Create()
+    return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sb.ToString())))).Replace('-', '')
 }
 
 # =====================================================================
@@ -320,11 +400,17 @@ function Run-Setup {
 
     # ------------------------------------------------------------ 4. game code
     Step 4 "Generating the game code from your copy"
-    if (-not (Test-Path (Join-Path $Port 'recompiled_game\ppu_recomp.h')) -or -not (Test-Path (Join-Path $Port 'project\spu\pm_wwsjob\spu_recomp.c')) -or $env:RFOM_REGEN) {
-        Info "This takes a few minutes."
+    $stampFile = Join-Path $Port 'recompiled_game\regen_stamp.txt'
+    $stamp = Get-RegenStamp
+    $oldStamp = if (Test-Path -LiteralPath $stampFile) { (Get-Content -LiteralPath $stampFile -TotalCount 1) } else { '' }
+    $have = (Test-Path (Join-Path $Port 'recompiled_game\ppu_recomp.h')) -and (Test-Path (Join-Path $Port 'project\spu\pm_wwsjob\spu_recomp.c'))
+    if (-not $have -or $env:RFOM_REGEN -or "$oldStamp".Trim() -ne $stamp) {
+        if ($have) { Info "This version changes how the game code is made: regenerating it (a few minutes)." }
+        else { Info "This takes a few minutes." }
         & $py tools\rfom_regen.py --eboot game\EBOOT.elf --game game\game.elf | Out-Host
         if ($LASTEXITCODE -ne 0) { Fail "Generating the game code failed (see the details)." }
-    } else { Info "Already generated (set RFOM_REGEN=1 to force)." }
+        [IO.File]::WriteAllText($stampFile, $stamp)
+    } else { Info "Already generated for this version." }
 
     # ------------------------------------------------------------ 5. build
     Step 5 "Building the game (about $(Get-BuildEstimate) the first time)"
@@ -368,6 +454,7 @@ if ($Worker -or $Console) {
         Read-Host "Press Enter to close"; exit 1
     }
     if ($Worker) { try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {} }
+    if ($ApplyUpdate) { Apply-Update }
     Run-Setup
 }
 
@@ -450,7 +537,11 @@ function New-Button($text, $x, $y, $w, $primary = $false) {
     return $b
 }
 
-$form.Controls.Add((New-Label 'Resistance: Fall of Man - PC port setup' 24 18 712 36 $fTitle))
+$form.Controls.Add((New-Label 'Resistance: Fall of Man - PC port setup' 24 18 520 36 $fTitle))
+$btnUpdate = New-Button 'Update' 556 18 180 $true
+$btnUpdate.Visible = $false
+$form.Controls.Add($btnUpdate)
+$script:upd = $null; $script:updCheck = $null; $script:updating = $false
 $form.Controls.Add((New-Label ("This builds the game on your PC from your own copy. Nothing from the game is downloaded. " +
     "The first time takes about $(Get-BuildEstimate) on this PC, plus installing the build tools if you don't have them.") 24 58 712 44 $fBody $cDim))
 
@@ -575,16 +666,23 @@ $btnDetails.Add_Click({
     }
 })
 
-function Start-Worker {
+function Start-Worker([switch]$ForUpdate) {
     $script:failed = $false; $script:finished = $false; $script:cur = 0; $script:buildPart = -1
+    $script:updating = [bool]$ForUpdate
     for ($i = 0; $i -lt 5; $i++) { Set-StepState $i 0 }
     $bar.Value = 0; $lblStatus.ForeColor = $cDim; $lblStatus.Text = 'Starting...'
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    if ($ForUpdate) {
+        $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`" -Worker -ApplyUpdate"
+        $bar.Style = 'Marquee'; $bar.MarqueeAnimationSpeed = 30
+    } else {
+    $bar.Style = 'Continuous'
     $gd = if ($script:game.Kind -eq 'legacy') { '' } else { $script:game.Root }
     # a trailing backslash would escape the closing quote on the command line
     if ($gd) { $gd = $gd.TrimEnd('\'); if ($gd -match '^[A-Za-z]:$') { $gd += '\.' } }
     $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`" -Worker" + $(if ($gd) { " -GameDir `"$gd`"" } else { '' })
+    }
     $psi.WorkingDirectory = $Port
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
@@ -597,7 +695,7 @@ function Start-Worker {
     $script:proc = $p
     # not Enabled=false: disabled flat buttons draw near-black text on the dark background
     $btnStart.Enabled = $false; $btnPick.ForeColor = $cDim; $btnPick.Cursor = [System.Windows.Forms.Cursors]::Default
-    $btnStart.Text = 'Working...'
+    $btnStart.Text = 'Working...'; $btnUpdate.Enabled = $false
 }
 
 function Handle-Line([string]$line) {
@@ -617,6 +715,15 @@ function Handle-Line([string]$line) {
         $script:failed = $true
         Set-StepState $script:cur 3
         $lblStatus.ForeColor = $cBad; $lblStatus.Text = $Matches[1]
+        return
+    }
+    if ($line -eq '@@UPDATED') {
+        # the new files are in place, this script included: start the new setup,
+        # which goes straight on to rebuild what changed
+        Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -WindowStyle Hidden `
+            -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`" -AutoStart" -WorkingDirectory $Port
+        $script:finished = $true; $script:proc = $null
+        $form.Close()
         return
     }
     if ($line -eq '@@DONE') {
@@ -649,6 +756,20 @@ function Handle-Line([string]$line) {
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 100
 $timer.Add_Tick({
+    if ($script:updCheck -and $script:updCheck.Handle.IsCompleted) {
+        $res = $null
+        try { $res = $script:updCheck.PS.EndInvoke($script:updCheck.Handle) | Select-Object -Last 1 } catch {}
+        try { $script:updCheck.PS.Dispose() } catch {}
+        $script:updCheck = $null
+        if ($res -and $res.Tag) {
+            $script:upd = $res
+            $btnUpdate.Text = "Update to $($res.Tag)"; $btnUpdate.Visible = $true
+            if ($Update -and -not $script:proc) { $btnUpdate.PerformClick() }
+            elseif (-not $script:proc) { $lblStatus.ForeColor = $cText; $lblStatus.Text = "A newer version ($($res.Tag)) is out on GitHub. Press Update to get it." }
+        } elseif ($Update -and -not $script:proc) {
+            $lblStatus.ForeColor = $cDim; $lblStatus.Text = "No newer version found on GitHub - you're up to date."
+        }
+    }
     if (-not $script:queue) { return }
     $line = $null; $n = 0
     while ($n -lt 400 -and $script:queue.TryDequeue([ref]$line)) { Handle-Line $line; $n++ }
@@ -658,7 +779,13 @@ $timer.Add_Tick({
         while ($script:queue.TryDequeue([ref]$line)) { Handle-Line $line }
         $code = $script:proc.ExitCode
         $script:proc = $null
-        $btnPick.ForeColor = $cText; $btnPick.Cursor = [System.Windows.Forms.Cursors]::Hand; $btnStart.Enabled = $true
+        $btnPick.ForeColor = $cText; $btnPick.Cursor = [System.Windows.Forms.Cursors]::Hand; $btnStart.Enabled = [bool]$script:game; $btnUpdate.Enabled = $true
+        $bar.Style = 'Continuous'
+        if ($script:updating) {
+            $script:updating = $false; $btnStart.Text = 'Start setup'
+            if (-not $script:failed) { $lblStatus.ForeColor = $cBad; $lblStatus.Text = "The update stopped (code $code). Show details says why; nothing was changed if it failed before 'Putting ... in place'." }
+            return
+        }
         if ($script:finished -and $code -eq 0) {
             $btnStart.Text = 'Play'
         } else {
@@ -672,6 +799,18 @@ $timer.Add_Tick({
     }
 })
 $timer.Start()
+
+$btnUpdate.Add_Click({
+    if ($script:proc -or -not $script:upd) { return }
+    # from the launcher's Update button the question was already asked there
+    if ($Update) { $script:updAsked = $true }
+    if ($script:updAsked) { Start-Worker -ForUpdate; return }
+    $a = [System.Windows.Forms.MessageBox]::Show($form,
+        "Update to $($script:upd.Tag)?`n`nSetup downloads it from GitHub, puts it in place (your settings, key bindings, saves and game stay as they are), then rebuilds what changed - usually a lot quicker than the first build.",
+        'Update', 'YesNo', 'Question')
+    if ($a -ne 'Yes') { return }
+    Start-Worker -ForUpdate
+})
 
 $btnStart.Add_Click({
     if ($btnStart.Text -eq 'Play') {
@@ -701,6 +840,26 @@ $form.Add_Shown({
     Set-Game $r
     if ((Test-Path (Join-Path $Port 'build\ResistanceFoM.exe')) -and (Test-Path (Join-Path $Port 'build_game\ResistanceFoMGame.exe')) -and $r) {
         $lblStatus.Text = 'The game is already built. Start setup again after updating the port (it skips what is done), or just play.'
+    }
+    if ($AutoStart -and $script:game) { Start-Worker; return }
+    # check GitHub for a newer release in the background (the window stays responsive)
+    if (Get-LocalVersion) {
+        if ($Update) { $lblStatus.ForeColor = $cDim; $lblStatus.Text = 'Checking GitHub for the newest version...' }
+        # a background PowerShell has none of this script's functions, so the check is spelled out here
+        $chk = {
+            param($cur, $repo)
+            try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+            function V([string]$t) { $t = "$t".Trim().TrimStart('v', 'V'); if ($t -notmatch '\.') { $t += '.0' }; try { return [version]$t } catch { return $null } }
+            $c = V $cur
+            if (-not $c) { return }
+            $rel = Invoke-RestMethod -UseBasicParsing -TimeoutSec 15 -Headers @{ 'User-Agent' = 'RFoM-PC-port-setup' } -Uri "https://api.github.com/repos/$repo/releases/latest"
+            $n = V $rel.tag_name
+            if ($n -and $n -gt $c) { [pscustomobject]@{ Tag = [string]$rel.tag_name } }
+        }
+        $ps = [PowerShell]::Create()
+        [void]$ps.AddScript($chk.ToString())
+        [void]$ps.AddArgument((Get-LocalVersion)); [void]$ps.AddArgument($Repo)
+        $script:updCheck = @{ PS = $ps; Handle = $ps.BeginInvoke() }
     }
 })
 

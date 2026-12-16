@@ -35,7 +35,9 @@ namespace Gdiplus { using std::min; using std::max; }
 #include <vector>
 #include <functional>
 
+#include <winhttp.h>
 #ifdef _MSC_VER
+#pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "shell32.lib")
@@ -104,6 +106,95 @@ static const int FOV_MIN = 60, FOV_MAX = 150, FOV_DEF = 82;   // 82 = the game's
 static int g_fov = FOV_DEF;
 
 static std::string path_of(const char* name) { return std::string(g_dir) + "\\" + name; }
+
+// ---- updates -----------------------------------------------------------------
+// VERSION (a release's number, e.g. "0.96") against the newest GitHub release.
+// Checked once in the background at start; a newer one shows an Update button
+// above Play, which hands over to Setup ("Setup.bat update": download, put in
+// place, rebuild what changed).
+static HWND g_hw;
+static const char* REPO = "Psyykosis/Resistance-Fall-of-Man-Recomp";
+static std::string g_version;               // this copy's, "" for a dev folder (no check)
+static std::string g_update_tag;            // newer release's tag, set before WM_APP_UPDATE
+static bool g_update_avail = false;
+static const UINT WM_APP_UPDATE = WM_APP + 1;
+
+static void read_version()
+{
+    FILE* f = fopen(path_of("VERSION").c_str(), "r");
+    if (!f) return;
+    char b[32] = {0};
+    if (fgets(b, sizeof b, f)) { g_version = b; while (!g_version.empty() && isspace((unsigned char)g_version.back())) g_version.pop_back(); }
+    fclose(f);
+}
+// "v0.96" / "0.96" / "1.0.2" -> comparable parts
+static std::vector<int> ver_parts(const std::string& s)
+{
+    std::vector<int> v; size_t i = 0;
+    while (i < s.size() && !isdigit((unsigned char)s[i])) i++;
+    while (i < s.size()) {
+        int n = 0; bool any = false;
+        while (i < s.size() && isdigit((unsigned char)s[i])) { n = n * 10 + (s[i] - '0'); i++; any = true; }
+        if (any) v.push_back(n);
+        if (i < s.size() && s[i] == '.') i++; else break;
+    }
+    return v;
+}
+static bool ver_newer(const std::string& a, const std::string& b)   // a > b
+{
+    std::vector<int> x = ver_parts(a), y = ver_parts(b);
+    if (x.empty() || y.empty()) return false;
+    for (size_t i = 0; i < std::max(x.size(), y.size()); i++) {
+        const int p = i < x.size() ? x[i] : 0, q = i < y.size() ? y[i] : 0;
+        if (p != q) return p > q;
+    }
+    return false;
+}
+static std::string https_get(const wchar_t* host, const std::wstring& path)
+{
+    std::string out;
+    HINTERNET s = WinHttpOpen(L"RFoM-PC-port-launcher", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) s = WinHttpOpen(L"RFoM-PC-port-launcher", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) return out;
+    WinHttpSetTimeouts(s, 5000, 5000, 8000, 8000);
+    HINTERNET c = WinHttpConnect(s, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", path.c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : NULL;
+    if (r && WinHttpSendRequest(r, L"Accept: application/vnd.github+json\r\n", (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(r, NULL)) {
+        DWORD code = 0, sz = sizeof code;
+        WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &sz, WINHTTP_NO_HEADER_INDEX);
+        if (code == 200) {
+            DWORD avail = 0;
+            while (WinHttpQueryDataAvailable(r, &avail) && avail && out.size() < (1u << 20)) {
+                std::string buf(avail, 0); DWORD got = 0;
+                if (!WinHttpReadData(r, &buf[0], avail, &got) || !got) break;
+                out.append(buf.data(), got);
+            }
+        }
+    }
+    if (r) WinHttpCloseHandle(r);
+    if (c) WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+    return out;
+}
+static DWORD WINAPI update_check_thread(void*)
+{
+    std::wstring path = L"/repos/";
+    for (const char* p = REPO; *p; p++) path += (wchar_t)*p;
+    path += L"/releases/latest";
+    const std::string js = https_get(L"api.github.com", path);
+    const size_t k = js.find("\"tag_name\"");
+    if (k == std::string::npos) return 0;
+    const size_t q1 = js.find('"', js.find(':', k) + 1);
+    const size_t q2 = q1 == std::string::npos ? q1 : js.find('"', q1 + 1);
+    if (q2 == std::string::npos) return 0;
+    const std::string tag = js.substr(q1 + 1, q2 - q1 - 1);
+    if (ver_newer(tag, g_version)) {
+        g_update_tag = tag;
+        if (g_hw) PostMessageA(g_hw, WM_APP_UPDATE, 0, 0);
+    }
+    return 0;
+}
 
 static void load_settings()
 {
@@ -438,7 +529,7 @@ static float text_h(Graphics& g, const std::wstring& t, Font* f, float w)
 // ===========================================================================
 // Widgets: rebuilt by layout() for the current page, then painted / hit-tested
 // ===========================================================================
-enum WType { W_NAV, W_PLAY, W_BUTTON, W_DROP, W_SLIDER, W_TOGGLE, W_KEY, W_KEYX, W_ROW };
+enum WType { W_NAV, W_PLAY, W_BUTTON, W_DROP, W_SLIDER, W_TOGGLE, W_KEY, W_KEYX, W_ROW, W_UPDATE };
 struct Widget {
     WType t; RectF r; int id = 0, sub = 0;
     bool scroll = true;          // lives in the scrolling content area
@@ -452,7 +543,6 @@ static std::vector<Widget> g_w;
 static float g_scroll[P_COUNT], g_content_h = 0;
 static int g_hot = -1, g_press = -1;
 static RectF g_view;                     // content viewport (client coordinates)
-static HWND g_hw;
 
 // dropdown overlay
 enum { DD_SETTING = 1, DD_PADINT, DD_MLOOK };
@@ -536,6 +626,12 @@ static void layout()
     }
     Widget& play = add(W_PLAY, RectF(SF(20), ch - SF(96), SF(SIDEBAR - 40), SF(58)), 0, 0, false);
     play.title = "Play"; play.help = "Saves everything and starts the game.";
+    if (g_update_avail) {
+        Widget& up = add(W_UPDATE, RectF(SF(20), ch - SF(148), SF(SIDEBAR - 40), SF(42)), 0, 0, false);
+        up.title = "Update to " + g_update_tag;
+        up.help = "A newer version of the port is out on GitHub. Setup downloads it, keeps your settings, key "
+                  "bindings, saves and game, and rebuilds what changed.";
+    }
 
     g_view = RectF(SF(SIDEBAR), 0, cw - SF(SIDEBAR), ch - SF(FOOT));
     const float x = SF(SIDEBAR + PAD), w = std::min(cw - SF(SIDEBAR + 2 * PAD) - SF(10), SF(720));
@@ -905,7 +1001,8 @@ static void paint(HDC hdc)
             } else text(g, L"RESISTANCE", f_title, C_TEXT, RectF(SF(24), SF(34), SF(SIDEBAR - 30), SF(44)));
         }
         text(g, L"FALL OF MAN", f_sub, C_ACCENT, RectF(SF(26), SF(76), SF(SIDEBAR - 30), SF(20)), AL_L, true);
-        text(g, L"PC port \x00B7 work in progress", f_tiny, C_FAINT, RectF(SF(26), SF(98), SF(SIDEBAR - 30), SF(18)));
+        text(g, g_version.empty() ? std::wstring(L"PC port \x00B7 work in progress") : L"PC port \x00B7 v" + W(g_version),
+             f_tiny, C_FAINT, RectF(SF(26), SF(98), SF(SIDEBAR - 30), SF(18)));
         for (int i = 0; i < (int)g_w.size(); i++) {
             const Widget& w = g_w[i];
             if (w.t == W_NAV) {
@@ -915,6 +1012,11 @@ static void paint(HDC hdc)
                 if (sel) fill_rr(g, RectF(w.r.X, w.r.Y + SF(10), SF(3), w.r.Height - SF(20)), SF(1.5), C_ACCENT);
                 text(g, W(w.title), f_nav, sel ? C_TEXT : hot ? Color(255, 205, 208, 212) : C_DIM,
                      RectF(w.r.X + SF(18), w.r.Y, w.r.Width - SF(18), w.r.Height));
+            } else if (w.t == W_UPDATE) {
+                const bool hot = i == g_hot;
+                fill_rr(g, w.r, SF(8), hot ? Color(255, 40, 42, 47) : Color(255, 30, 32, 36));
+                stroke_rr(g, w.r, SF(8), C_ACCENT, SF(1.5));
+                text(g, W(w.title), f_btn, hot ? C_TEXT : Color(255, 214, 216, 220), w.r, AL_C);
             } else if (w.t == W_PLAY) {
                 const bool hot = i == g_hot, down = i == g_press;
                 fill_rr(g, w.r, SF(8), down ? C_ACCENT : hot ? C_ACCENT_HOT : C_ACCENT);
@@ -1062,6 +1164,16 @@ static void click(int i, float x, float y)
     switch (w.t) {
     case W_NAV: if (g_page != w.id) { g_page = w.id; close_dropdown(); } break;
     case W_PLAY: play(); return;
+    case W_UPDATE:
+        if (MessageBoxA(g_hw, ("Update to " + g_update_tag + "?\n\nThe launcher closes and Setup opens: it downloads the update from "
+                               "GitHub, keeps your settings, key bindings, saves and game, and rebuilds what changed "
+                               "(usually a lot quicker than the first build). Then press Play.").c_str(),
+                        "Update", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+        save_settings(); ctl_save();
+        if ((INT_PTR)ShellExecuteA(g_hw, "open", path_of("Setup.bat").c_str(), "update", g_dir, SW_SHOWMINNOACTIVE) > 32)
+            DestroyWindow(g_hw);
+        else toast("Couldn't start Setup.bat for the update.");
+        return;
     case W_DROP: open_dropdown(w); break;
     case W_SLIDER: g_drag = w.id; SetCapture(g_hw); slider_set(w.id, x); break;
     case W_TOGGLE: if (w.id == TG_INVERT) { g_minv = !g_minv; ctl_save(); } break;
@@ -1123,6 +1235,7 @@ static LRESULT CALLBACK wndproc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
         SetWindowPos(hw, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         invalidate(); return 0; }
     case WM_TIMER: KillTimer(hw, 1); g_toast.clear(); invalidate(); return 0;
+    case WM_APP_UPDATE: g_update_avail = true; invalidate(); return 0;
     case WM_MOUSEMOVE: {
         const float x = (float)GET_X_LPARAM(lp), y = (float)GET_Y_LPARAM(lp);
         TRACKMOUSEEVENT tme = { sizeof tme, TME_LEAVE, hw, 0 }; TrackMouseEvent(&tme);
@@ -1219,6 +1332,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int show)
     if (char* sl = strrchr(g_dir, '\\')) *sl = 0;
     load_settings();
     ctl_load();
+    read_version();
 
     // "Launcher.exe --play": straight into the game, no launcher window, no console
     if (cmd && strstr(cmd, "--play")) {
@@ -1253,6 +1367,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int show)
     if (cmd && strstr(cmd, "--scroll ")) g_scroll[g_page] = (float)atof(strstr(cmd, "--scroll ") + 9);
     ShowWindow(g_hw, show);
     UpdateWindow(g_hw);
+    if (!g_version.empty()) { HANDLE t = CreateThread(NULL, 0, update_check_thread, NULL, 0, NULL); if (t) CloseHandle(t); }
 
     MSG m;
     while (GetMessageA(&m, NULL, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageA(&m); }

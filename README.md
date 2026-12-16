@@ -26,7 +26,7 @@ A static recompilation of the PS3 game *Resistance: Fall of Man* into a native W
 
 3. After that just use **`Launcher.exe`**. It has the settings (display mode, resolution, frame rate, anti-aliasing, FOV, mouse sensitivity) and the key bindings.
 
-**Updating:** when there's a new release, download its zip and unzip it over your old `ResistancePort` folder (say yes to replacing files), then run `Setup.bat` again. Your game files, saves and settings stay, and it skips everything that's already done, so it's mostly just the rebuild. Other than that you can just use the launcher.
+**Updating:** the launcher checks GitHub when you open it, and when there's a new version an **Update** button shows up above Play. Click it and Setup downloads the update, keeps your settings, key bindings, saves and game, and rebuilds whatever changed, which is way quicker than the first build. Then just hit Play. (This starts with v0.96, so if you're on v0.95 you have to grab v0.96 by hand once: download its zip, unzip it over your old `ResistancePort` folder and run `Setup.bat`.)
 
 **First launch:** the game shows its own one-time "initial setup" screens. The first time you load into a level for example York, the world will render black for maybe 20 seconds or so while the graphics shaders are loading; after that first time, levels should load normally.
 
