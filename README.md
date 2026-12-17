@@ -2,7 +2,7 @@
 
 A static recompilation of the PS3 game *Resistance: Fall of Man* into a native Windows program. No emulation: the game's PowerPC and SPU code is translated to C/C++ and compiled for your PC, with a Direct3D 12 renderer, keyboard and mouse controls, and higher resolutions.
 
-> ⚠️ **Not Perfect.** I myself have only tested it **on my pc** (Ryzen 5 3600, Radeon RX 6700 XT, 32 GB RAM, Windows 11). People have beaten the whole game on it, but there's still bugs here and there. Some crashes may happen but should be few and far between.
+> ⚠️ **Not Perfect.** I myself have only tested it **on my pc** (Ryzen 5 3600, Radeon RX 6700 XT, 32 GB RAM, Windows 11). People have beaten the whole game on it, but there's still bugs here and there. Some crashes may happen but should be few and far between, most would-be crashes should be saved and turned into a couple second hitch that recovers.
 
 > **This repository contains no game files and no game code.** You need your own copy of the game. The setup builds everything game-specific on your PC from that copy.
 
