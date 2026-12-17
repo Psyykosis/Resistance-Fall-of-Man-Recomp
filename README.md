@@ -82,6 +82,7 @@ If you hit a problem, let me know how to reproduce it and what it was, and if yo
 - FFmpeg 7.1.1 (gyan.dev build), downloaded during setup for the game's videos: GPL/LGPL, not part of this repository.
 - RPCS3 (`key_vault.cpp`), downloaded during setup and used only to decrypt your own copy.
 - The port's own code: MIT, see `LICENSE`.
+- Shoutout to [miroslavdanutalexandru-alt](https://github.com/miroslavdanutalexandru-alt), whose [fork](https://github.com/miroslavdanutalexandru-alt/Resistance-Fall-of-Man-Recomp) had an in-game overlay for changing settings first. That's what made me realize this needed one too, and it inspired the in-game menu.
 
 *Resistance: Fall of Man* is © Sony Interactive Entertainment, developed by Insomniac Games. This is an unofficial fan project, not affiliated with or endorsed by Sony or Insomniac. Please own the game you play.
 
