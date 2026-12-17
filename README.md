@@ -1,8 +1,8 @@
-# Resistance: Fall of Man — native PC port/recomp (95% finished)
+# Resistance: Fall of Man — native PC port/recomp (99% finished)
 
 A static recompilation of the PS3 game *Resistance: Fall of Man* into a native Windows program. No emulation: the game's PowerPC and SPU code is translated to C/C++ and compiled for your PC, with a Direct3D 12 renderer, keyboard and mouse controls, and higher resolutions.
 
-> ⚠️ **Not Perfect.** I myself have only tested it **on my pc** (Ryzen 5 3600, Radeon RX 6700 XT, 32 GB RAM, Windows 11) haven't beat the game, but gotten up to Cheddar Gorge. To my knowledge no one has gotten past there yet, so things could go wrong after. Some crashes may happen but should be few and far between.
+> ⚠️ **Not Perfect.** I myself have only tested it **on my pc** (Ryzen 5 3600, Radeon RX 6700 XT, 32 GB RAM, Windows 11). People have beaten the whole game on it, but there's still bugs here and there. Some crashes may happen but should be few and far between.
 
 > **This repository contains no game files and no game code.** You need your own copy of the game. The setup builds everything game-specific on your PC from that copy.
 
@@ -24,23 +24,31 @@ A static recompilation of the PS3 game *Resistance: Fall of Man* into a native W
    - there's a progress bar for the build and a time estimate based on your CPU. The first time is usually 20-60 minutes plus the tool installs. If something goes wrong it tells you what, and **Show details** has the full log;
    - when it's done press **Play**.
 
-3. After that just use **`Launcher.exe`**. It has the settings (display mode, resolution, frame rate, anti-aliasing, FOV, mouse sensitivity) and the key bindings.
+3. After that just use **`Launcher.exe`**. It has the settings (display mode, resolution, frame rate, anti-aliasing, FOV, audio, mouse sensitivity) and the key bindings. Most of it can be changed in game too, see below.
 
 **Updating:** the launcher checks GitHub when you open it, and when there's a new version an **Update** button shows up above Play. Click it and Setup downloads the update, keeps your settings, key bindings, saves and game, and rebuilds whatever changed, which is way quicker than the first build. Then just hit Play. (This starts with v0.96, so if you're on v0.95 you have to grab v0.96 by hand once: download its zip, unzip it over your old `ResistancePort` folder and run `Setup.bat`.)
 
 **First launch:** the game shows its own one-time "initial setup" screens. The first time you load into a level for example York, the world will render black for maybe 20 seconds or so while the graphics shaders are loading; after that first time, levels should load normally.
 
+## In-game menu
+
+Press **F1** in game (or Back + Start on a controller) to open the port's own menu, styled after the PS3's XMB. It has pretty much everything the launcher has: display, graphics, audio, controls and key bindings, and most of it changes right away without restarting. The couple of settings that do need a restart (render resolution and texture filtering), it'll ask if you want to restart and apply them when you close the menu, and it restarts the game for you. Opening it pauses the game when it can. F1 can be rebound like any other key.
+
+The Audio tab has separate volume for the main menu and in-game, because the main menu is way louder than the levels for some reason, plus a master volume and a mute when you Alt+Tab.
+
+Skulls and Photo Mode tabs are in there too, those are coming soon.
+
 ## Controls
 
-This does have keyboard and mouse support. It should be hotswappable but I haven't tested it with controller myself as I don't use controller. Button prompts should show keys for keyboard and should switch back for controller, and certain things I didn't like like how the melee and interact button were the same button on PS3 have been separated into separate keys. You can configure keyboard and mouse controls in the launcher.
+This does have keyboard and mouse support. It should be hotswappable but I haven't tested it with controller myself as I don't use controller. Button prompts should show keys for keyboard and should switch back for controller, and certain things I didn't like like how the melee and interact button were the same button on PS3 have been separated into separate keys. You can configure keyboard and mouse controls in the launcher or the in-game menu. Zoom can be hold or toggle (hold is the default), and the zoom amount scales with your FOV so it doesn't zoom in a mile at high FOV.
 
 ## Status
 
-This is a work in progress, tested on a single PC. The campaign has been played from the start through Cheddar Gorge; I haven't gone any further than Cheddar Gorge on this version so it's no man's land as I said:
+This is a work in progress, tested mostly on a single PC. The campaign has been played start to finish:
 
 - It is mostly CPU bound, uses very little GPU. Even with how CPU bound it is, it likely won't skyrocket your usage the way that emulating would. Your temp may go up but still far less than emulating does and all while giving better performance.
 - Performance is currently still limited by the game's SPU job system and varies by area; so having a decent CPU helps most.
-- There are occasional rare freezes and other bugs. The port watches for some freezes and may restart the game process automatically.
+- There are occasional rare freezes and other bugs. The port watches for some of them and gets the game going again on its own, worst case you'd notice a few second hitch.
 
 If you hit a problem, let me know how to reproduce it and what it was, and if you can, send the `logs\run.log` from that session too (it's in the logs folder), that helps a ton, and I'll see if I can fix it.
 
@@ -57,11 +65,12 @@ If you hit a problem, let me know how to reproduce it and what it was, and if yo
 - Shadows may flicker on and off at some times, but again it's rare and I am not sure what triggers it or how to reproduce it so I just have to play until it happens.
 - In intensive areas, sound may or may not become slightly staticky when FPS/performance drops (most noticeable right when coming out of the crater in York at the very beginning). Another SPU job issue, the sound mixing is one of those jobs so it gets bogged down right along with everything else.
 - FSR causing ghosting with some things like the sky at some rare moments.
-- One unknown, Rollers. On RPCS3, Rollers were the biggest problem, they would always crash your game when they come on screen unless you used OpenGL, Rollers would crash the game when on screen. This may be fixed or may not be, considering this uses DirectX 12 and not Vulkan. I have yet to get to where they spawn, I believe it is in Bracknell.
-- Out of bounds water like off the dock in Grimsby or under the bridge in Manchester has some triangles on it.
 - Custcenes jittering slightly.
 
 ## Some Plans
+
+- Halo style skulls, as toggleable modifiers in the in-game menu. Thunderstorm first.
+- Photo mode.
 
 - (ADDED) Revamping how the game runs in terms of windows, so that it doesn't open the CMD log window and doesn't reopen when loading into missions. The CMD is just for debugging and the reopen happens because on the PS3 disc the game is separated into two different programs, the main menu is one program and the level is another program, and on the PS3 when you load into a level from the main menu it opens that next program, the window is just the separate program. I plan on making them both load in one window and removing the CMD log.
 - Adding DLSS 5 into the launcher as an optional graphics setting. It may be possible to do yourself with Reshade, but Reshade itself is untested (will be tested eventually) and it may not be able to read the depth buffer properly, so feel free to try Reshade yourself and let me know how it turns out. It should be directed to build_game\ResistanceFoMGame.exe. DLSS 5 would be much more straightforward done through the launcher because it would work through the same pipeline as FSR 3.1, just swapping it out. I cannot test it myself because I do not have an Nvidia GPU at the moment.

@@ -22,6 +22,7 @@ MOUSE3     = L1         # Alternate fire
 MOUSE2     = R3         # Zoom / aim
 R          = SQUARE     # Reload
 MOUSE4     = SQUARE     # Reload
+V          = TRIANGLE   # Melee
 MOUSE5     = TRIANGLE   # Melee
 E          = R2         # Weapon wheel
 G          = CIRCLE     # Throw grenade

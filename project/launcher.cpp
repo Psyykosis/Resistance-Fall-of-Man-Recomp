@@ -60,7 +60,7 @@ struct Setting {
     int sel;
 };
 
-enum { S_DISPLAY, S_WINDOW, S_FPS, S_VSYNC, S_RES, S_FSR, S_ANISO, S_FILTER, S_SHARPEN, S_AIM, S_COUNT };
+enum { S_DISPLAY, S_WINDOW, S_FPS, S_VSYNC, S_RES, S_FSR, S_ANISO, S_FILTER, S_SHARPEN, S_AIM, S_ZOOM, S_ZOOMFOV, S_COUNT };
 static std::vector<Setting> g_set = {
     { "display", "Display mode",
       "Borderless fills the screen and lets you Alt+Tab instantly. Windowed uses the window size below. "
@@ -103,6 +103,14 @@ static std::vector<Setting> g_set = {
       "The game's aim assist: your aim slows down over an enemy and gets pulled toward it. Auto turns it off "
       "while you play with keyboard and mouse and keeps it on with a controller.",
       { {"Auto  (off for keyboard & mouse)", "auto"}, {"On  (PS3 original)", "on"}, {"Off", "off"} }, 0 },
+    { "zoom", "Zoom",
+      "Toggle: a click zooms in, the next click zooms back out, like on PS3. Hold: you stay zoomed while the "
+      "button is held. Either way the click now works while you're turning (on PS3 it was ignored until you held still).",
+      { {"Toggle  (PS3 original)", "toggle"}, {"Hold", "hold"} }, 1 },
+    { "zoomfov", "Zoom with a wider view",
+      "Scaled: aiming and scopes zoom in by the same amount as on PS3, measured from your field of view, so a "
+      "wide view doesn't make the scope jump in extra far. Original: they always use the game's own zoomed view.",
+      { {"Scaled to your field of view", "scaled"}, {"Original", "original"} }, 0 },
 };
 
 static char g_dir[MAX_PATH];
@@ -201,9 +209,17 @@ static DWORD WINAPI update_check_thread(void*)
     return 0;
 }
 
+/* v222: settings only the in-game menu changes (audio): kept as they are
+ * when the launcher rewrites settings.ini / settings.bat. */
+struct KeepKey { const char* ini; const char* env; std::string v; };
+static std::vector<KeepKey> g_keep = { { "volmaster", "RFOM_VOL_MASTER", "" }, { "volmenu", "RFOM_VOL_MENU", "" },
+                                       { "volgame", "RFOM_VOL_GAME", "" }, { "bgmute", "RFOM_BG_MUTE", "" } };
+static int g_vol[3] = { 100, 100, 100 }, g_bgmute = 0;   /* v224: g_keep[0..2], g_keep[3] */
 static void load_settings()
 {
     for (auto& s : g_set) s.sel = s.def;
+    for (auto& k : g_keep) k.v.clear();
+    g_vol[0] = g_vol[1] = g_vol[2] = 100; g_bgmute = 0;
     g_fov = FOV_DEF;
     FILE* f = fopen(path_of("settings.ini").c_str(), "r");
     if (!f) return;
@@ -215,6 +231,9 @@ static void load_settings()
         char* v = eq + 1;
         v[strcspn(v, "\r\n")] = 0;
         if (!strcmp(line, "fov")) { int x = atoi(v); if (x >= FOV_MIN && x <= FOV_MAX) g_fov = x; }
+        for (auto& k : g_keep) if (!strcmp(k.ini, line)) k.v = v;
+        for (int i = 0; i < 3; i++) if (!strcmp(g_keep[i].ini, line)) { int x = atoi(v); g_vol[i] = x < 0 ? 0 : x > 100 ? 100 : x; }
+        if (!strcmp(line, "bgmute")) g_bgmute = atoi(v) ? 1 : 0;
         for (auto& s : g_set)
             if (!strcmp(s.key, line))
                 for (size_t i = 0; i < s.choices.size(); i++)
@@ -226,10 +245,13 @@ static const char* val(int i) { return g_set[i].choices[g_set[i].sel].value; }
 
 static bool save_settings()
 {
+    for (int i = 0; i < 3; i++) g_keep[i].v = std::to_string(g_vol[i]);
+    g_keep[3].v = g_bgmute ? "1" : "0";
     FILE* f = fopen(path_of("settings.ini").c_str(), "w");
     if (!f) return false;
     for (auto& s : g_set) fprintf(f, "%s=%s\n", s.key, s.choices[s.sel].value);
     fprintf(f, "fov=%d\n", g_fov);
+    for (auto& k : g_keep) if (!k.v.empty()) fprintf(f, "%s=%s\n", k.ini, k.v.c_str());
     fclose(f);
     f = fopen(path_of("settings.bat").c_str(), "w");
     if (!f) return false;
@@ -245,6 +267,9 @@ static bool save_settings()
     fprintf(f, "set \"RSX_FSR=%s\"\n", val(S_FSR));
     fprintf(f, "set \"RFOM_FOV=%d\"\n", g_fov);
     fprintf(f, "set \"RFOM_AIM_ASSIST=%s\"\n", val(S_AIM));
+    fprintf(f, "set \"RFOM_ZOOM_MODE=%s\"\n", val(S_ZOOM));
+    fprintf(f, "set \"RFOM_ZOOM_FOV=%s\"\n", val(S_ZOOMFOV));
+    for (auto& k : g_keep) if (!k.v.empty()) fprintf(f, "set \"%s=%s\"\n", k.env, k.v.c_str());
     fclose(f);
     return true;
 }
@@ -262,7 +287,7 @@ static const Act g_acts[] = {
     { "Crouch",              "L2",         "Movement", "", false },
     { "Fire",                "R1",         "Combat", "", false },
     { "Alternate fire",      "L1",         "Combat", "Each weapon's secondary mode (Bullseye tag, Auger shield...).", false },
-    { "Zoom / aim",          "R3",         "Combat", "Toggles the weapon's zoom.", false },
+    { "Zoom / aim",          "R3",         "Combat", "Zooms in with the weapon. Toggle or hold: see Zoom below.", false },
     { "Reload",              "SQUARE",     "Combat", "", false },
     { "Melee",               "TRIANGLE",   "Combat", "Melee attack. Using switches and doors is a separate key below.", false },
     { "Weapon wheel",        "R2",         "Combat", "Hold to pick a weapon.", false },
@@ -275,6 +300,8 @@ static const Act g_acts[] = {
     { "Spotlight",           "DPAD_RIGHT", "Actions", "", false },
     { "Pause menu",          "START",      "Menus", "", false },
     { "Journal",             "SELECT",     "Menus", "Intel, objectives and the map.", false },
+    { "Port menu",           "PORTMENU",   "Menus", "Opens the port's own in-game menu (settings, audio, key bindings). "
+                                                    "F1 if nothing is set; Back + Start on a controller always works.", false },
     { "Voice chat",          "L3",         "Menus", "", true },     // online only: kept in the file, not shown
     { "Look up",             "RS_UP",      "Look with keys", "Optional: turn the camera with keys as well as the mouse.", false },
     { "Look down",           "RS_DOWN",    "Look with keys", "Optional: turn the camera with keys as well as the mouse.", false },
@@ -304,7 +331,7 @@ static const char* g_default_binds[][2] = {
     {"MOUSE1","R1"},{"MOUSE3","L1"},{"MOUSE2","R3"},{"R","SQUARE"},{"MOUSE4","SQUARE"},{"MOUSE5","TRIANGLE"},
     {"E","R2"},{"G","CIRCLE"},{"WHEELUP","DPAD_UP"},{"WHEELDOWN","DPAD_DOWN"},
     {"F","INTERACT"},{"1","DPAD_LEFT"},{"T","DPAD_RIGHT"},
-    {"ESC","START"},{"TAB","SELECT"},
+    {"ESC","START"},{"TAB","SELECT"},{"F1","PORTMENU"},
     {"UP","RS_UP"},{"DOWN","RS_DOWN"},{"LEFT","RS_LEFT"},{"RIGHT","RS_RIGHT"},
 };
 
@@ -542,8 +569,8 @@ struct Widget {
     std::string title, help;     // for the help strip
     bool disabled = false;
 };
-enum Page { P_DISPLAY, P_GRAPHICS, P_CONTROLS, P_ABOUT, P_COUNT };
-static const char* g_page_name[P_COUNT] = { "Display", "Graphics", "Controls", "About" };
+enum Page { P_DISPLAY, P_GRAPHICS, P_AUDIO, P_CONTROLS, P_ABOUT, P_COUNT };
+static const char* g_page_name[P_COUNT] = { "Display", "Graphics", "Audio", "Controls", "About" };
 static int g_page = P_DISPLAY;
 static std::vector<Widget> g_w;
 static float g_scroll[P_COUNT], g_content_h = 0;
@@ -554,10 +581,10 @@ static RectF g_view;                     // content viewport (client coordinates
 enum { DD_SETTING = 1, DD_PADINT, DD_MLOOK };
 static struct { bool open = false; int kind = 0, idx = 0, hot = -1; RectF anchor, list; float item_h = 0; } g_dd;
 // sliders
-enum { SL_FOV = 1, SL_SENS };
+enum { SL_FOV = 1, SL_SENS, SL_VOL0, SL_VOL1, SL_VOL2 };   /* v224: master / main menu / in-game volume */
 static int g_drag = 0;                   // slider being dragged
 // toggles
-enum { TG_INVERT = 1 };
+enum { TG_INVERT = 1, TG_BGMUTE };
 // buttons
 enum { BT_RESET_CTL = 1, BT_RESET_GFX, BT_FOLDER, BT_LOGS, BT_WEB, BT_CONTROLS_TXT };
 // key capture
@@ -661,11 +688,12 @@ static void layout()
             Widget& row = add(W_ROW, RectF(x - SF(12), y, w + SF(24), SF(ROWH)), -1);
             row.title = "Field of view";
             row.help = "Horizontal field of view in degrees. 82\xC2\xB0 matches the PS3; 90-110\xC2\xB0 is typical on PC. "
-                       "Zooming and scopes keep their own zoom.";
+                       "How far aiming and scopes zoom from there is set just below.";
             deco(D_LABEL, RectF(x, y, w - SF(CTLW) - SF(16), SF(ROWH)), "Field of view");
             Widget& sl = add(W_SLIDER, RectF(x + w - SF(CTLW), y + SF(12), SF(CTLW), SF(ROWH - 24)), SL_FOV);
             sl.title = row.title; sl.help = row.help;
             y += SF(ROWH);
+            layout_setting_row(x, y, w, S_ZOOMFOV);
         } else {
             deco(D_H2, RectF(x, y, w, SF(22)), "RESOLUTION"); y += SF(26);
             layout_setting_row(x, y, w, S_RES);
@@ -679,6 +707,31 @@ static void layout()
             Widget& b = add(W_BUTTON, RectF(x, y, SF(210), SF(38)), BT_RESET_GFX);
             b.title = "Restore default settings"; b.help = "Puts every Display and Graphics setting back to its default.";
             y += SF(38);
+        }
+    } else if (g_page == P_AUDIO) {   /* v224: the same levels as the in-game menu's Audio tab */
+        deco(D_H1, RectF(x, y, w, SF(34)), "Audio"); y += SF(36);
+        deco(D_INTRO, RectF(x, y, w, SF(20)), "Volume levels. These can also be changed live from the in-game menu.");
+        y += SF(40);
+        deco(D_H2, RectF(x, y, w, SF(22)), "VOLUME"); y += SF(26);
+        static const char* vt[3] = { "Master volume", "Main menu volume", "In-game volume" };
+        static const char* vh[3] = { "Everything the game plays, on top of the two below.",
+            "The title screen and main menus. They're mixed much louder than the levels, so this is the one to turn down.",
+            "Missions, cutscenes and the pause menu." };
+        for (int i = 0; i < 3; i++) {
+            Widget& row = add(W_ROW, RectF(x - SF(12), y, w + SF(24), SF(ROWH)), -20 - i);
+            row.title = vt[i]; row.help = vh[i];
+            deco(D_LABEL, RectF(x, y, w - SF(CTLW) - SF(16), SF(ROWH)), vt[i]);
+            Widget& sl = add(W_SLIDER, RectF(x + w - SF(CTLW), y + SF(12), SF(CTLW), SF(ROWH - 24)), SL_VOL0 + i);
+            sl.title = row.title; sl.help = row.help; y += SF(ROWH);
+        }
+        y += SF(18);
+        deco(D_H2, RectF(x, y, w, SF(22)), "OTHER"); y += SF(26);
+        {
+            Widget& row = add(W_ROW, RectF(x - SF(12), y, w + SF(24), SF(ROWH)), -23);
+            row.title = "Mute in background"; row.help = "Silences the game while another window is in front (Alt+Tab).";
+            deco(D_LABEL, RectF(x, y, w - SF(CTLW) - SF(16), SF(ROWH)), "Mute in background");
+            Widget& tg = add(W_TOGGLE, RectF(x + w - SF(48), y + SF(14), SF(48), SF(24)), TG_BGMUTE);
+            tg.title = row.title; tg.help = row.help; y += SF(ROWH);
         }
     } else if (g_page == P_CONTROLS) {
         deco(D_H1, RectF(x, y, w, SF(34)), "Controls"); y += SF(36);
@@ -739,6 +792,7 @@ static void layout()
             d.title = row.title; d.help = row.help; y += SF(ROWH);
         }
         layout_setting_row(x, y, w, S_AIM);
+        layout_setting_row(x, y, w, S_ZOOM);
         {
             Widget& row = add(W_ROW, RectF(x - SF(12), y, w + SF(24), SF(ROWH)), -5);
             row.title = "Free the mouse cursor";
@@ -778,11 +832,12 @@ static void layout()
              "Direct3D 12 renderer and keyboard & mouse controls. No emulator.");
         y += SF(58);
         deco(D_ABOUT_TEXT, RectF(x, y, w, SF(48)),
-             "Work in progress. It has been tested on one PC and played from the start through Grimsby; later "
-             "levels are untested and may crash or look wrong.");
+             "Work in progress. The campaign has been played start to finish, but there can still be bugs and the "
+             "odd crash. If you run into one, the logs folder has what's needed to report it.");
         y += SF(76);
         deco(D_H2, RectF(x, y, w, SF(22)), "IN-GAME KEYS"); y += SF(30);
         static const char* keys[][2] = {
+            { "F1", "Open the in-game menu: settings, audio, key bindings (changeable on the Controls page)" },
             { "Alt + Enter", "Switch between windowed and borderless" },
             { "F8", "Free / capture the mouse cursor (changeable on the Controls page)" },
             { "F12", "Save a capture of the current frame (rsxcap folder) for bug reports" },
@@ -842,12 +897,14 @@ static void draw_chevron(Graphics& g, float cx, float cy, float sz, const Color&
 static float slider_frac(int id)
 {
     if (id == SL_FOV) return (float)(g_fov - FOV_MIN) / (FOV_MAX - FOV_MIN);
+    if (id >= SL_VOL0 && id <= SL_VOL2) return g_vol[id - SL_VOL0] / 100.0f;
     return (float)((g_msens - 0.1) / (4.0 - 0.1));
 }
 static std::wstring slider_text(int id)
 {
     wchar_t b[64];
     if (id == SL_FOV) swprintf(b, 64, g_fov == FOV_DEF ? L"%d\x00B0  (PS3)" : L"%d\x00B0", g_fov);
+    else if (id >= SL_VOL0 && id <= SL_VOL2) swprintf(b, 64, L"%d%%", g_vol[id - SL_VOL0]);
     else swprintf(b, 64, L"%.2fx", g_msens);
     return b;
 }
@@ -931,7 +988,7 @@ static void paint(HDC hdc)
             text(g, slider_text(w.id), f_body, C_TEXT, RectF(r.X + r.Width - SF(84), r.Y, SF(84), r.Height), AL_R);
             break; }
         case W_TOGGLE: {
-            const bool on = w.id == TG_INVERT ? g_minv != 0 : false;
+            const bool on = w.id == TG_INVERT ? g_minv != 0 : w.id == TG_BGMUTE ? g_bgmute != 0 : false;
             fill_rr(g, r, r.Height / 2, on ? C_ACCENT : (hot ? C_CTL_HOT : C_CTL));
             if (!on) stroke_rr(g, r, r.Height / 2, C_BORDER, SF(1));
             const float d = r.Height - SF(8);
@@ -1097,10 +1154,11 @@ static void slider_set(int id, float x)
         const float tx = r.X + SF(8), tw = r.Width - SF(100);
         float f = (x - tx) / tw; f = std::max(0.0f, std::min(1.0f, f));
         if (id == SL_FOV) g_fov = FOV_MIN + (int)lround(f * (FOV_MAX - FOV_MIN));
+        else if (id >= SL_VOL0 && id <= SL_VOL2) g_vol[id - SL_VOL0] = (int)lround(f * 100);
         else { int st = (int)lround((0.1 + f * 3.9) * 20); g_msens = std::max(2, std::min(80, st)) / 20.0; }
     }
 }
-static void slider_commit(int id) { if (id == SL_FOV) save_settings(); else ctl_save(); }
+static void slider_commit(int id) { if (id == SL_FOV || (id >= SL_VOL0 && id <= SL_VOL2)) save_settings(); else ctl_save(); }
 
 static void capture_done(const char* key)
 {
@@ -1126,7 +1184,7 @@ static void capture_done(const char* key)
 
 static void restore_graphics()
 {
-    for (auto& s : g_set) s.sel = s.def;
+    for (int i = 0; i < S_COUNT; i++) if (i != S_AIM && i != S_ZOOM) g_set[i].sel = g_set[i].def;   /* the Controls page ones stay */
     g_fov = FOV_DEF; save_settings();
     toast("Display and Graphics settings restored to their defaults.");
 }
@@ -1195,7 +1253,8 @@ static void click(int i, float x, float y)
         return;
     case W_DROP: open_dropdown(w); break;
     case W_SLIDER: g_drag = w.id; SetCapture(g_hw); slider_set(w.id, x); break;
-    case W_TOGGLE: if (w.id == TG_INVERT) { g_minv = !g_minv; ctl_save(); } break;
+    case W_TOGGLE: if (w.id == TG_INVERT) { g_minv = !g_minv; ctl_save(); }
+                   else if (w.id == TG_BGMUTE) { g_bgmute = !g_bgmute; save_settings(); } break;
     case W_KEY: g_cap_a = w.id; g_cap_k = w.sub; break;
     case W_BUTTON:
         if (w.id == BT_RESET_CTL) {

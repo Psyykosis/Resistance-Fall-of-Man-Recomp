@@ -898,6 +898,34 @@
 "        rfom_jb_jump(ctx, _jb_ea);   /* v145: back to the setjmp frame (does not return if found) */"
 ]
 }
+],
+"func_001EA9E8": [
+{
+"at": 11,
+"ctx": "        uint64_t _cs_30 = R_30;",
+"rm": [],
+"add": [
+"        if (g_rfom_time_freeze == 2) { ctx->gpr[3] = 0; return; }   /* v214: game timers get no time (as when paused) -- the in-game menu (project/overlay.cpp) */"
+]
+}
+],
+"func_000513C0": [
+{
+"at": 22,
+"ctx": "        vm_write64_stk(R_1 + 0x90, R_0);",
+"rm": [],
+"add": [
+"        rfom_ringwait_begin();   /* v224: the main thread waited forever here when a raw-SPU result never came (project/stubs.cpp) */"
+]
+},
+{
+"at": 50,
+"ctx": "loc_00051438:",
+"rm": [],
+"add": [
+"        if (rfom_ringwait_timeout(\"000513C0\")) goto loc_000513EC;   /* v224 */"
+]
+}
 ]
 },
 "preamble": [
@@ -945,7 +973,10 @@
 "#define _RCX_RL do { R_0 = ctx->gpr[0]; R_1 = ctx->gpr[1]; R_2 = ctx->gpr[2]; R_3 = ctx->gpr[3]; R_4 = ctx->gpr[4]; R_5 = ctx->gpr[5]; R_6 = ctx->gpr[6]; R_7 = ctx->gpr[7]; R_8 = ctx->gpr[8]; R_9 = ctx->gpr[9]; R_10 = ctx->gpr[10]; R_11 = ctx->gpr[11]; R_12 = ctx->gpr[12]; R_21 = ctx->gpr[21]; R_22 = ctx->gpr[22]; R_23 = ctx->gpr[23]; R_24 = ctx->gpr[24]; R_25 = ctx->gpr[25]; R_26 = ctx->gpr[26]; R_27 = ctx->gpr[27]; R_28 = ctx->gpr[28]; R_29 = ctx->gpr[29]; R_30 = ctx->gpr[30]; R_31 = ctx->gpr[31]; R_cr = ctx->cr; R_lr = ctx->lr; R_xer = ctx->xer; } while (0)",
 "extern \"C\" uint64_t rfom_movie_evwait_us(void);   /* v130 */",
 "#define _RCX_RL do { R_0 = ctx->gpr[0]; R_1 = ctx->gpr[1]; R_2 = ctx->gpr[2]; R_3 = ctx->gpr[3]; R_4 = ctx->gpr[4]; R_5 = ctx->gpr[5]; R_6 = ctx->gpr[6]; R_7 = ctx->gpr[7]; R_8 = ctx->gpr[8]; R_9 = ctx->gpr[9]; R_10 = ctx->gpr[10]; R_11 = ctx->gpr[11]; R_23 = ctx->gpr[23]; R_24 = ctx->gpr[24]; R_25 = ctx->gpr[25]; R_26 = ctx->gpr[26]; R_27 = ctx->gpr[27]; R_28 = ctx->gpr[28]; R_29 = ctx->gpr[29]; R_30 = ctx->gpr[30]; R_31 = ctx->gpr[31]; R_cr = ctx->cr; R_lr = ctx->lr; R_xer = ctx->xer; } while (0)",
-"#define _RCX_RL do { R_0 = ctx->gpr[0]; R_1 = ctx->gpr[1]; R_2 = ctx->gpr[2]; R_3 = ctx->gpr[3]; R_4 = ctx->gpr[4]; R_5 = ctx->gpr[5]; R_6 = ctx->gpr[6]; R_7 = ctx->gpr[7]; R_8 = ctx->gpr[8]; R_9 = ctx->gpr[9]; R_10 = ctx->gpr[10]; R_11 = ctx->gpr[11]; R_12 = ctx->gpr[12]; R_19 = ctx->gpr[19]; R_20 = ctx->gpr[20]; R_21 = ctx->gpr[21]; R_22 = ctx->gpr[22]; R_23 = ctx->gpr[23]; R_24 = ctx->gpr[24]; R_25 = ctx->gpr[25]; R_26 = ctx->gpr[26]; R_27 = ctx->gpr[27]; R_28 = ctx->gpr[28]; R_29 = ctx->gpr[29]; R_30 = ctx->gpr[30]; R_31 = ctx->gpr[31]; R_cr = ctx->cr; R_lr = ctx->lr; R_xer = ctx->xer; } while (0)"
+"#define _RCX_RL do { R_0 = ctx->gpr[0]; R_1 = ctx->gpr[1]; R_2 = ctx->gpr[2]; R_3 = ctx->gpr[3]; R_4 = ctx->gpr[4]; R_5 = ctx->gpr[5]; R_6 = ctx->gpr[6]; R_7 = ctx->gpr[7]; R_8 = ctx->gpr[8]; R_9 = ctx->gpr[9]; R_10 = ctx->gpr[10]; R_11 = ctx->gpr[11]; R_12 = ctx->gpr[12]; R_19 = ctx->gpr[19]; R_20 = ctx->gpr[20]; R_21 = ctx->gpr[21]; R_22 = ctx->gpr[22]; R_23 = ctx->gpr[23]; R_24 = ctx->gpr[24]; R_25 = ctx->gpr[25]; R_26 = ctx->gpr[26]; R_27 = ctx->gpr[27]; R_28 = ctx->gpr[28]; R_29 = ctx->gpr[29]; R_30 = ctx->gpr[30]; R_31 = ctx->gpr[31]; R_cr = ctx->cr; R_lr = ctx->lr; R_xer = ctx->xer; } while (0)",
+"extern \"C\" volatile int g_rfom_time_freeze;   /* v214 project/stubs.cpp */",
+"extern \"C\" void rfom_ringwait_begin(void);",
+"extern \"C\" int rfom_ringwait_timeout(const char* where);"
 ],
 "header": [
 {

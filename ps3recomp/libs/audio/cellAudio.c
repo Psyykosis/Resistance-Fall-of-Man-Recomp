@@ -148,6 +148,29 @@ static unsigned long long g_audio_dropped;   /* frames the device had no room fo
 /* Resistance port v193: set by the seamless exitspawn handoff (stubs.cpp) so the
  * outgoing program goes quiet while the next one boots behind it. */
 volatile int g_audio_handoff_mute = 0;
+/* v222: volume from the in-game menu (0..1; < 0 = not read yet). The front
+ * end (ResistanceFoM.exe) and the game program each use their own level
+ * times the master. RFOM_VOL_MASTER / RFOM_VOL_MENU / RFOM_VOL_GAME in
+ * percent; RFOM_BG_MUTE=1 silences the game while another window has focus. */
+volatile float g_audio_vol_master = -1.0f, g_audio_vol_menu = -1.0f, g_audio_vol_game = -1.0f;
+volatile int   g_audio_bg_mute = -1;
+static float audio_env_pct(const char* k) { const char* e = getenv(k); float v = e ? (float)atof(e) / 100.0f : 1.0f; return v < 0 ? 0 : v > 1 ? 1 : v; }
+#ifdef _WIN32
+static int audio_is_menu_program(void)
+{
+    static int m = -1;
+    if (m < 0) { char p[MAX_PATH] = ""; GetModuleFileNameA(NULL, p, MAX_PATH);
+                 const char* b = strrchr(p, '\\'); b = b ? b + 1 : p; m = _stricmp(b, "ResistanceFoM.exe") == 0; }
+    return m;
+}
+static int audio_in_background(void)
+{
+    HWND fg = GetForegroundWindow(); DWORD pid = 0;
+    if (!fg) return 0;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid != GetCurrentProcessId();
+}
+#endif
 static volatile int  s_mix_thread_running = 0;
 static thread_t      s_mix_thread;
 #ifndef _WIN32
@@ -382,6 +405,25 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
         static int mute = -1;
         if (mute < 0) mute = getenv("PS3_MUTE") ? 1 : 0;
         memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
+        /* v222: volume (ramped per sample: no click when it changes) */
+        { if (g_audio_vol_master < 0.0f) g_audio_vol_master = audio_env_pct("RFOM_VOL_MASTER");
+          if (g_audio_vol_menu < 0.0f)   g_audio_vol_menu   = audio_env_pct("RFOM_VOL_MENU");
+          if (g_audio_vol_game < 0.0f)   g_audio_vol_game   = audio_env_pct("RFOM_VOL_GAME");
+          if (g_audio_bg_mute < 0)     { const char* e = getenv("RFOM_BG_MUTE"); g_audio_bg_mute = e ? atoi(e) : 0; }
+          float tgt = g_audio_vol_master * (audio_is_menu_program() ? g_audio_vol_menu : g_audio_vol_game);
+          if (g_audio_bg_mute > 0 && audio_in_background()) tgt = 0.0f;
+          static float cur = -1.0f;
+          if (cur < 0.0f) cur = tgt;
+          float* fb = (float*)buf;
+          if (cur != tgt || cur != 1.0f) {
+              const float step = 1.0f / 2400.0f;   /* full swing in 50 ms */
+              for (u32 i = 0; i < num_samples; i++) {
+                  if (cur < tgt) { cur += step; if (cur > tgt) cur = tgt; }
+                  else if (cur > tgt) { cur -= step; if (cur < tgt) cur = tgt; }
+                  const float g = cur * cur;   /* perceptual: 50% on the slider ~ -12 dB */
+                  fb[2 * i] *= g; fb[2 * i + 1] *= g;
+              }
+          } }
         s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples,
                                                (mute || g_audio_handoff_mute) ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
     }

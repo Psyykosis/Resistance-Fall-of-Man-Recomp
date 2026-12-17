@@ -140,6 +140,20 @@ static HRESULT shc_compile_ex(const char* src, size_t len, const char* name, con
 static HRESULT shc_compile(const char* src, size_t len, const char* name, const char* entry,
                            const char* target, ID3DBlob** code, ID3DBlob** err)
 { return shc_compile_ex(src, len, name, entry, target, code, err, 0); }
+/* v205: vertex programs compile with IEEE strictness (no mul+add fusing or
+ * reordering). The game draws some surfaces twice with two different vertex
+ * programs -- a depth-only pass, then the colour pass with depth test EQUAL
+ * (fp 01674A01 vs 24 -> fp 01674941 vs 25: the quarry water). On the RSX
+ * both programs give bit-identical positions; FXC optimised them differently,
+ * so in places the colour pass missed by an ulp and whole triangles of the
+ * surface were left out (the clear colour / the ground below showed through,
+ * changing with the view). RSX_VS_STRICT=0 = old (the cache key differs). */
+static int vs_strict_on(const char* target)
+{
+    static int en = -1;
+    if (en < 0) { const char* e = getenv("RSX_VS_STRICT"); en = e ? atoi(e) : 1; }
+    return en && target && target[0] == 'v' && target[1] == 's';
+}
 static HRESULT shc_compile_ex(const char* src, size_t len, const char* name, const char* entry,
                               const char* target, ID3DBlob** code, ID3DBlob** err, int cache_only)
 {
@@ -155,6 +169,7 @@ static HRESULT shc_compile_ex(const char* src, size_t len, const char* name, con
         h = shc_hash(target, strlen(target) + 1, h);
         h = shc_hash(entry, strlen(entry) + 1, h);
         h = shc_hash(src, len, h);
+        if (vs_strict_on(target)) h = shc_hash("vs-ieee-strict", 14, h);   /* v205 */
         snprintf(path, sizeof path, "shadercache\\%016llX.dxbc", (unsigned long long)h);
         shk_h = h;
         const uint64_t ft0 = rft0();
@@ -188,11 +203,12 @@ static HRESULT shc_compile_ex(const char* src, size_t len, const char* name, con
      * their fully optimised bytecode. */
     static int fxo = -1;
     if (fxo < 0) { const char* e = getenv("RSX_FXC_OPT"); fxo = e ? atoi(e) : 1; }
-    HRESULT hr = D3DCompile(src, len, name, NULL, NULL, entry, target, fxo ? 0u : (1u << 14), 0, code, err);
+    const UINT strict = vs_strict_on(target) ? (1u << 13) : 0u;   /* D3DCOMPILE_IEEE_STRICTNESS */
+    HRESULT hr = D3DCompile(src, len, name, NULL, NULL, entry, target, (fxo ? 0u : (1u << 14)) | strict, 0, code, err);
     if (FAILED(hr) && !fxo) {
         if (*code) { (*code)->lpVtbl->Release(*code); *code = NULL; }
         if (err && *err) { (*err)->lpVtbl->Release(*err); *err = NULL; }
-        hr = D3DCompile(src, len, name, NULL, NULL, entry, target, 0, 0, code, err);
+        hr = D3DCompile(src, len, name, NULL, NULL, entry, target, strict, 0, code, err);
     }
     rft(17, 0u, (uint32_t)len, ftc);
     QueryPerformanceCounter(&q1); QueryPerformanceFrequency(&qf);
@@ -716,6 +732,7 @@ static u32                   s_vbb_index;          /* virtual backbuffer of the 
 static int                   s_disp_borderless;
 static RECT                  s_disp_windowed_rect; /* window rect to restore from borderless */
 static float                 s_blit_sharpen;
+static int                   s_blit_point;   /* v219: RSX_FILTER=point */
 
 /* Resistance port (v136): internal render resolution. RSX_RES_SCALE=<f>
  * (1 = the PS3's 1280x720; 1.5 = 1920x1080; 2 = 2560x1440; 3 = 3840x2160).
@@ -934,9 +951,33 @@ static void disp_set_borderless(HWND hwnd, int on)
     fprintf(stderr, "[display] %s%c", on ? "borderless fullscreen" : "windowed", 10);
 }
 
+/* v219: windowed client size, live (the in-game menu). Borderless: remembered
+ * for the next switch to windowed. */
+static void disp_set_window_size(HWND hwnd, int cw, int ch)
+{
+    if (cw < 320 || ch < 200) return;
+    RECT wr = { 0, 0, cw, ch };
+    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+    MONITORINFO mi; mi.cbSize = sizeof mi;
+    GetMonitorInfoA(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
+    const int w = wr.right - wr.left, h = wr.bottom - wr.top;
+    const int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2, y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
+    s_disp_windowed_rect.left = x; s_disp_windowed_rect.top = y; s_disp_windowed_rect.right = x + w; s_disp_windowed_rect.bottom = y + h;
+    if (!s_disp_borderless) SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    InterlockedExchange(&s_sc_resize, 1);
+    fprintf(stderr, "[display] window %dx%d%c", cw, ch, 10);
+}
+#define WM_RSX_DISPLAY (WM_APP + 0x50)   /* wp: 1 borderless / 0 windowed */
+#define WM_RSX_WINSIZE (WM_APP + 0x51)   /* wp: width, lp: height */
+/* v219: from any thread -- the window's own thread does the work */
+void rsx_display_set(int borderless) { if (s_d3d.hwnd) PostMessageA(s_d3d.hwnd, WM_RSX_DISPLAY, (WPARAM)(borderless ? 1 : 0), 0); }
+void rsx_window_size_set(int w, int h) { if (s_d3d.hwnd) PostMessageA(s_d3d.hwnd, WM_RSX_WINSIZE, (WPARAM)w, (LPARAM)h); }
+
 static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
+    case WM_RSX_DISPLAY: if ((int)wp != s_disp_borderless) disp_set_borderless(hwnd, (int)wp); return 0;
+    case WM_RSX_WINSIZE: disp_set_window_size(hwnd, (int)wp, (int)lp); return 0;
     case WM_SIZE:
         InterlockedExchange(&s_sc_resize, 1);   /* the render thread resizes the swap chain */
         if (wp == SIZE_MINIMIZED) fprintf(stderr, "[window] minimized t=%llu%c", (unsigned long long)GetTickCount64(), 10);
@@ -986,6 +1027,8 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 /* v149: the direct mouse look keeps its own count (stubs.cpp) */
                 InterlockedExchangeAdd(&g_kbm_ml_dx, ri.data.mouse.lLastX);
                 InterlockedExchangeAdd(&g_kbm_ml_dy, ri.data.mouse.lLastY);
+                { extern volatile long g_kbm_raw_dx, g_kbm_raw_dy;   /* v202: untouched raw count for tools */
+                  InterlockedExchangeAdd(&g_kbm_raw_dx, ri.data.mouse.lLastX); InterlockedExchangeAdd(&g_kbm_raw_dy, ri.data.mouse.lLastY); }
             }
             if (ri.data.mouse.usButtonFlags & RI_MOUSE_WHEEL)
                 InterlockedExchangeAdd(&g_kbm_wheel, (short)ri.data.mouse.usButtonData);
@@ -1068,6 +1111,12 @@ int rsx_d3d12_handoff_info(char* out, int n)
     return 1;
 }
 void* rsx_d3d12_hwnd(void) { return (void*)s_d3d.hwnd; }
+/* v214: for the in-game menu (project/overlay.cpp) */
+void* rsx_d3d12_device(void) { return (void*)s_d3d.device; }
+void* rsx_d3d12_queue(void) { return (void*)s_d3d.cmd_queue; }
+void rsx_set_filter_point(int on) { s_blit_point = on ? 1 : 0; }   /* v219 */
+void rsx_set_sharpen(float v) { if (v < 0.0f) v = 0.0f; if (v > 2.0f) v = 2.0f; s_blit_sharpen = v; }   /* v216: live from the menu */
+volatile int g_rsx_vsync_live = -1;   /* v216: -1 = RSX_VSYNC, else the sync interval 0..4 */
 
 static HWND create_window(u32 width, u32 height, const char* title)
 {
@@ -1170,6 +1219,7 @@ static const char s_blit_hlsl[] =
     "V vs(uint id : SV_VertexID) { V o; float2 uv = float2((id << 1) & 2, id & 2);\n"
     "  o.uv = uv; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
     "float4 ps(V i) : SV_Target {\n"
+    "  if (k.w > 0) i.uv = (floor(i.uv / k.yz) + 0.5) * k.yz;\n"   /* v219: Sharp pixels = sample texel centres */
     "  float3 c = t0.Sample(s0, i.uv).rgb;\n"
     "  if (k.x > 0) {\n"
     "    float3 n = t0.Sample(s0, i.uv + float2(0, -k.z)).rgb + t0.Sample(s0, i.uv + float2(0, k.z)).rgb\n"
@@ -1228,8 +1278,9 @@ static int blit_init(void)
     rp[1].DescriptorTable.NumDescriptorRanges = 1; rp[1].DescriptorTable.pDescriptorRanges = &rg;
     rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_STATIC_SAMPLER_DESC sm = {0};
-    { const char* e = getenv("RSX_FILTER");
-      sm.Filter = (e && !_stricmp(e, "point")) ? D3D12_FILTER_MIN_MAG_MIP_POINT : D3D12_FILTER_MIN_MAG_MIP_LINEAR; }
+    { const char* e = getenv("RSX_FILTER");   /* v219: always linear; "point" snaps to texel centres in the shader (live switch) */
+      s_blit_point = (e && !_stricmp(e, "point")) ? 1 : 0;
+      sm.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR; }
     sm.AddressU = sm.AddressV = sm.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     sm.MaxLOD = D3D12_FLOAT32_MAX; sm.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_ROOT_SIGNATURE_DESC rd = {0};
@@ -1305,6 +1356,9 @@ static void sc_resize(void)
     fprintf(stderr, "[display] output %ux%u%c", s_sc_w, s_sc_h, 10);
 }
 
+/* v214: the in-game menu draws on top of the finished frame, in the swap
+ * chain's own resolution, right before Present (set by project/overlay.cpp). */
+void (*g_rsx_overlay_fn)(void* cmdlist, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned w, unsigned h) = 0;
 /* Scale the finished guest frame (virtual backbuffer s_d3d.frame_index) into
  * the swap chain, letterboxed to its aspect, and present. */
 static void present_blit(int vs)
@@ -1350,11 +1404,16 @@ static void present_blit(int vs)
     D3D12_GPU_DESCRIPTOR_HANDLE g;
     s_blit_srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_blit_srv_heap, &g);
     g.ptr += (UINT64)fi * s_blit_srv_inc;
-    const float k[4] = { s_blit_sharpen, 1.0f / (float)SC(s_d3d.width), 1.0f / (float)SC(s_d3d.height), 0.0f };
+    const float k[4] = { s_blit_sharpen, 1.0f / (float)SC(s_d3d.width), 1.0f / (float)SC(s_d3d.height), s_blit_point ? 1.0f : 0.0f };
     cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 0, 4, k, 0);
     cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 1, g);
     cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+    if (g_rsx_overlay_fn) {   /* v214 */
+        D3D12_VIEWPORT ov = {0}; ov.Width = (float)s_sc_w; ov.Height = (float)s_sc_h; ov.MaxDepth = 1.0f;
+        cl->lpVtbl->RSSetViewports(cl, 1, &ov);
+        g_rsx_overlay_fn((void*)cl, rtv, s_sc_w, s_sc_h);
+    }
 
     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
@@ -3563,7 +3622,7 @@ static int vp_get_vs_uncached(const rsx_state* st)
     s_d3d.vp_vs[slot].vs   = vb;
     s_d3d.vp_vs[slot].vs_gf = vgf;
     s_d3d.vp_vs[slot].pending = pend;
-    s_d3d.vp_vs[slot].src = fsr_mode() ? _strdup(hlsl) : NULL;   /* v165 */
+    s_d3d.vp_vs[slot].src = _strdup(hlsl);   /* v165; v220: always (FSR can be switched on live) */
     ReleaseSRWLockExclusive(&s_vs_lock);
     vs_const_runs(&s_d3d.vp_vs[slot], hlsl);
     { rsx_vp_input_analysis an; an.input_mask = 0xFFFFu;
@@ -3907,6 +3966,25 @@ static void fp_set_unnorm_inner(const D3D12DrawRecord* dr);
  * coordinate is mirrored in the shader (rsx_sampm). Per unit: bit0 u mirror,
  * bit1 v mirror, bit2 u mirror-once, bit3 v mirror-once. RSX_MIRROR=0 off. */
 static u8 s_fp_mirror[16]; static u32 s_fp_mirror_mask;
+/* v211: smooth upscaling of tiny render targets. The bloom/glare (the haze
+ * around lights) is blurred at 80x48 and stretched over the whole screen by
+ * one bilinear sample: 16x at 720p, 48x at the 4K render size, where the
+ * bilinear creases between its texels show as a grid in the haze. A unit that
+ * samples a render target at least 6x smaller than the surface being drawn is
+ * read with a B-spline bicubic filter (4 bilinear taps) instead.
+ * RSX_RT_BICUBIC=0 off. */
+static u32 s_fp_bicubic_mask;
+/* v211b: the actual grid (F12 frame_62: blobs on a 48-pixel lattice = one
+ * texel of the 80x48 bloom at 4K). The bloom chain downsamples the scene with
+ * a few taps placed for 720p; with every surface 3x bigger each tap reads a
+ * ninth of the area it was meant to average, so the small bright spots alias
+ * into a pattern that sits on the bloom's texel grid and crawls when the view
+ * moves ("CRT effect"). Units that read a render target into a SMALL render
+ * target (a downsample or blur pass, target <= 480 guest pixels wide, source
+ * at least as wide) take 4 bilinear taps spread over the scale factor
+ * (rsx_sampd), so each tap averages what it averaged on the PS3. Only with
+ * RSX_RES_SCALE > 1.25. RSX_RT_DOWNFILTER=0 off. */
+static u32 s_fp_down_mask;
 static void fp_set_unnorm(const D3D12DrawRecord* dr)
 {
     fp_set_unnorm_inner(dr);
@@ -3926,6 +4004,26 @@ static void fp_set_unnorm(const D3D12DrawRecord* dr)
               h ^= 0x3A000000u | ((u32)u << 8) | f; h *= 16777619u;
           }
           if (s_fp_mirror_mask) s_fp_unnorm_key = h | 1u;
+      } }
+    s_fp_bicubic_mask = 0; s_fp_down_mask = 0;
+    { static int en = -1, dn = -1;
+      if (en < 0) { const char* e = getenv("RSX_RT_BICUBIC"); en = e ? atoi(e) : 1;
+                    const char* d = getenv("RSX_RT_DOWNFILTER"); dn = d ? atoi(d) : 1; }
+      if ((en || dn) && dr) {
+          const u32 tw = dr->rt_w ? dr->rt_w : s_d3d.width, th = dr->rt_h ? dr->rt_h : s_d3d.height;
+          const int small_target = dr->rt_off != 0 && tw <= 480u;
+          for (int u = 0; u < RSX_UNITS && u < 16; u++) {
+              if (!dr->tex[u].set || dr->tex[u].cube || (s_fp_mirror_mask & (1u << u))) continue;
+              int rt = dr->tex_rt[u];
+              if (rt < 0) rt = off_rt_find(dr->tex[u].raw);   /* tex_rt is filled by the replay pre-pass */
+              if (rt < 0 || rt >= MAX_OFF_RTS) continue;
+              const u32 sw = s_d3d.off_rt[rt].w, sh = s_d3d.off_rt[rt].h;
+              if (!sw || !sh) continue;
+              if (en && sw * 6u <= tw && sh * 6u <= th) s_fp_bicubic_mask |= 1u << u;
+              else if (dn && small_target && rs_scale() > 1.25f && sw >= tw && (s_d3d.off_rt[rt].off != dr->rt_off)) s_fp_down_mask |= 1u << u;
+          }
+          if (s_fp_bicubic_mask | s_fp_down_mask) { u32 h = s_fp_unnorm_key ? s_fp_unnorm_key : 2166136261u;
+              h ^= 0xB1C00000u | s_fp_bicubic_mask | (s_fp_down_mask << 16); h *= 16777619u; s_fp_unnorm_key = h | 1u; }
       } }
     s_fp_clamp_mask = 0;
     static int npot = -1;
@@ -3980,6 +4078,38 @@ static void fp_set_unnorm(const D3D12DrawRecord* dr)
             (gclamp && gc)) s_fp_clamp_mask |= 1u << u;
     }
     if (s_fp_clamp_mask) { h ^= 0xC1A40000u | s_fp_clamp_mask; h *= 16777619u; s_fp_unnorm_key = h | 1u; }
+}
+/* v203: g_rsx_hide_hud (set by a tool, off otherwise): the 2D overlay drawn
+ * straight onto the display surface -- untextured quads or quads of small
+ * plain textures (HUD pieces, fonts, crosshair) -- is not drawn. Draws that
+ * sample a render target or a large image (scene composite, post passes,
+ * loading screens) still are. */
+volatile int g_rsx_hide_hud = 0;
+volatile int g_rsx_hud_off = 0;   /* v214: the in-game menu's "Show HUD" */
+/* v223: the alt-fire captions ("DOUBLE", "AIR BRAKE") come from a 512x512
+ * sheet through the HUD's own quad program (fp 0x01640001), so a size test
+ * alone let them through (F12 frame_58 op4671/4672). */
+static int hud_small_tex(const D3D12DrawRecord* dr)
+{
+    if (dr->tex[0].w < 640u && dr->tex[0].h < 360u) return 1;
+    return dr->fp_addr == 0x01640001u && dr->tex[0].w <= 512u && dr->tex[0].h <= 512u;
+}
+static int hud_draw_hidden(const D3D12DrawRecord* dr)
+{
+    if (g_rsx_hud_off && !g_rsx_hide_hud) {   /* same rule, from the menu setting */
+        if (dr->rt_off != 0 || dr->is_clear) return 0;
+        if (!dr->tex[0].set) return 1;
+        if (dr->tex_rt[0] >= 0) return 0;
+        return hud_small_tex(dr);
+    }
+    /* v203b: judged by unit 0 only -- the HUD quads (fp 0x01640001) leave
+     * earlier bindings on the other units (display buffer B on t1, 2560x720
+     * on t15), so 'every bound unit small' never matched (F12 frame_55).
+     * Untextured = an overlay quad too. */
+    if (!g_rsx_hide_hud || dr->rt_off != 0 || dr->is_clear) return 0;
+    if (!dr->tex[0].set) return 1;
+    if (dr->tex_rt[0] >= 0) return 0;
+    return hud_small_tex(dr);
 }
 static void fp_set_unnorm_inner(const D3D12DrawRecord* dr)
 {
@@ -4805,6 +4935,51 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         static int _n = 0;
         if (PS3_LOG_FIRST(_n, 4)) fprintf(stderr, "[MIRROR] fp=0x%X units 0x%X: %d sample(s)%c", fp_addr, s_fp_mirror_mask, nm, 10);
     }
+    if (s_fp_bicubic_mask) {   /* v211: see s_fp_bicubic_mask */
+        int nb = 0;
+        if (fp_str_replace(hlsl, sizeof hlsl, "SamplerState rsx_samp[16] : register(s0);",
+                "SamplerState rsx_samp[16] : register(s0);\n"
+                "float4 rsx_sampb(Texture2D t, SamplerState s, float2 uv) { uint w, h; t.GetDimensions(w, h);"
+                " float2 sz = float2(max(w, 1u), max(h, 1u)), p = uv * sz - 0.5, f = frac(p), i = p - f;"
+                " float2 f2 = f * f, f3 = f2 * f;"
+                " float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0, w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0,"
+                " w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0, w3 = f3 / 6.0;"
+                " float2 g0 = w0 + w1, g1 = w2 + w3, h0 = (w1 / g0) - 1.0 + i + 0.5, h1 = (w3 / g1) + 1.0 + i + 0.5;"
+                " h0 /= sz; h1 /= sz;"
+                " return g0.y * (g0.x * t.Sample(s, float2(h0.x, h0.y)) + g1.x * t.Sample(s, float2(h1.x, h0.y)))"
+                " + g1.y * (g0.x * t.Sample(s, float2(h0.x, h1.y)) + g1.x * t.Sample(s, float2(h1.x, h1.y))); }") == 1) {
+            for (u32 u = 0; u < 16; u++) {
+                if (!(s_fp_bicubic_mask & (1u << u))) continue;
+                char from[64], to[64];
+                snprintf(from, sizeof from, "rsx_tex[%u].Sample(rsx_samp[%u], ", u, u);
+                snprintf(to, sizeof to, "rsx_sampb(rsx_tex[%u], rsx_samp[%u], ", u, u);
+                const int k = fp_str_replace(hlsl, sizeof hlsl, from, to);
+                if (k > 0) nb += k;
+            }
+        }
+        static int _n = 0;
+        if (PS3_LOG_FIRST(_n, 6)) fprintf(stderr, "[RTBICUBIC] fp=0x%X units 0x%X: %d sample(s)%c", fp_addr, s_fp_bicubic_mask, nb, 10);
+    }
+    if (s_fp_down_mask) {   /* v211b: see s_fp_down_mask */
+        int nd = 0;
+        if (fp_str_replace(hlsl, sizeof hlsl, "SamplerState rsx_samp[16] : register(s0);",
+                "SamplerState rsx_samp[16] : register(s0);\n"
+                "float4 rsx_sampd(Texture2D t, SamplerState s, float2 uv) { uint w, h; t.GetDimensions(w, h);"
+                " float2 o = 0.75 / float2(max(w, 1u), max(h, 1u));"
+                " return 0.25 * (t.Sample(s, uv + float2(-o.x, -o.y)) + t.Sample(s, uv + float2(o.x, -o.y))"
+                " + t.Sample(s, uv + float2(-o.x, o.y)) + t.Sample(s, uv + o)); }") == 1) {
+            for (u32 u = 0; u < 16; u++) {
+                if (!(s_fp_down_mask & (1u << u))) continue;
+                char from[64], to[64];
+                snprintf(from, sizeof from, "rsx_tex[%u].Sample(rsx_samp[%u], ", u, u);
+                snprintf(to, sizeof to, "rsx_sampd(rsx_tex[%u], rsx_samp[%u], ", u, u);
+                const int k = fp_str_replace(hlsl, sizeof hlsl, from, to);
+                if (k > 0) nd += k;
+            }
+        }
+        static int _n = 0;
+        if (PS3_LOG_FIRST(_n, 12)) fprintf(stderr, "[RTDOWN] fp=0x%X units 0x%X: %d sample(s)%c", fp_addr, s_fp_down_mask, nd, 10);
+    }
     /* Resistance port: the alpha test. The per-draw b1 slot has carried
      * rsx_alphatest (enable/ref/func) all along, but no program read it, so
      * every alpha-tested draw was solid: York's weeds as opaque crumpled
@@ -5328,10 +5503,18 @@ static void fe_keycap_rgba(u8* out, int S, const char* label)
             fo = CreateFontA(-fh, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, 0, ANTIALIASED_QUALITY, 0, "Bahnschrift SemiBold Condensed");
             SelectObject(dc, fo);
             GetTextExtentPoint32A(dc, label, len, &sz);
-            if (sz.cx <= (x1 - x0)) break;   /* v160t: no outline on the letters -- full width, crisper */
+            if (sz.cx <= S - 2) break;   /* v213: the whole cell width (was the icon's span x0..x1): bigger letters */
         }
         SetBkMode(dc, TRANSPARENT);
-        RECT rc = { 0, 0, S, S };
+        /* v213: user -- "ESC" looked small and shoehorned next to BACK (sat high,
+         * centred on the cell while the hint text's baseline is lower). Now a
+         * bit larger, moved down 3/44 of the cell, with a soft drop shadow so it
+         * doesn't look pasted on. */
+        const int dy = S * 3 / 44, sh = S >= 24 ? 2 : 1;
+        RECT rc = { 0, dy, S, S + dy };
+        { RECT rs = { rc.left + sh, rc.top + sh, rc.right + sh, rc.bottom + sh };
+          SetTextColor(dc, RGB(150, 0, 0));           /* red = the dark layer, 150 = ~60% opaque */
+          DrawTextA(dc, label, len, &rs, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP); }
         SetTextColor(dc, RGB(255, 0, 0));
         for (int dy = -o; dy <= o && 0; dy++) for (int dx = -o; dx <= o; dx++) {
             if (!dx && !dy) continue;
@@ -7491,6 +7674,95 @@ static void off_rt_transition(int slot, D3D12_RESOURCE_STATES to)
     r->st = to;
 }
 
+/* v221 diag: F12 also probes the pixel under the crosshair (the screen
+ * centre). On the next presented frame, after every draw into a display-
+ * sized target, that pixel is copied out; logs\probe.txt then lists each draw
+ * that changed it (draw number = the manifest's op number). For one-off
+ * artefacts: aim at it, press F12. */
+#define PROBE_MAX 8192u
+#define PROBE_PTS 5   /* v221b: centre + 100 guest px left/right/up/down (the sky draw a hole sits in) */
+static const int s_probe_dx[PROBE_PTS] = { 0, -100, 100, 0, 0 }, s_probe_dy[PROBE_PTS] = { 0, 0, 0, -100, 100 };
+typedef struct { u32 d, fp, rt, n, blend, t0, t0fmt, t0w, t0h, dxgi; } ProbeRec;
+static int s_probe_arm, s_probe_on;
+static u32 s_probe_n;
+static ID3D12Resource* s_probe_rb;
+static ProbeRec s_probe_rec[PROBE_MAX];
+static void probe_after_draw(int slot, u32 d, const D3D12DrawRecord* dr)
+{
+    if (!s_probe_on || slot < 0 || s_probe_n >= PROBE_MAX) return;
+    OffRT* r = &s_d3d.off_rt[slot];
+    if (!r->res || r->w != s_d3d.width || r->h != s_d3d.height) return;
+    if (!s_probe_rb) {
+        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd = {0};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = (u64)PROBE_MAX * PROBE_PTS * 512; rd.Height = 1; rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&s_probe_rb)) || !s_probe_rb) {
+            s_probe_rb = NULL; s_probe_on = 0; return;
+        }
+    }
+    D3D12_RESOURCE_DESC desc; r->res->lpVtbl->GetDesc(r->res, &desc);
+    const D3D12_RESOURCE_STATES prior = r->st;
+    off_rt_transition(slot, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION src, dst;
+    memset(&src, 0, sizeof src); memset(&dst, 0, sizeof dst);
+    src.pResource = r->res; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src.SubresourceIndex = 0;
+    dst.pResource = s_probe_rb; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint.Footprint.Format = desc.Format;
+    dst.PlacedFootprint.Footprint.Width = 1; dst.PlacedFootprint.Footprint.Height = 1;
+    dst.PlacedFootprint.Footprint.Depth = 1; dst.PlacedFootprint.Footprint.RowPitch = 256;
+    for (int j = 0; j < PROBE_PTS; j++) {
+        const float k = (float)desc.Width / (float)r->w;   /* guest px -> surface px */
+        const u32 cx = (u32)((int)desc.Width / 2 + (int)(s_probe_dx[j] * k)), cy = (u32)((int)desc.Height / 2 + (int)(s_probe_dy[j] * k));
+        dst.PlacedFootprint.Offset = ((u64)s_probe_n * PROBE_PTS + j) * 512;
+        D3D12_BOX box = { cx, cy, 0, cx + 1, cy + 1, 1 };
+        s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, &box);
+    }
+    off_rt_transition(slot, prior);
+    ProbeRec* p = &s_probe_rec[s_probe_n++];
+    p->d = d; p->fp = dr->fp_addr; p->rt = r->off; p->n = dr->ib_count ? dr->ib_count : dr->vertex_count;
+    p->blend = (u32)dr->blend; p->t0 = dr->tex[0].off; p->t0fmt = dr->tex[0].fmt & 0xFF;
+    p->t0w = dr->tex[0].w; p->t0h = dr->tex[0].h; p->dxgi = (u32)desc.Format;
+}
+static void probe_finish(void)
+{
+    s_probe_on = 0;
+    FILE* f = fopen("logs\\probe.txt", "w");
+    if (!f) return;
+    fprintf(f, "Pixel under the crosshair, after each draw into a display-sized target (%u draws probed).%c", s_probe_n, 10);
+    fprintf(f, "Listed: draws that changed it.%c%c", 10, 10);
+    if (s_probe_rb && s_probe_n) {
+        wait_for_gpu();
+        D3D12_RANGE rr = { 0, (SIZE_T)s_probe_n * PROBE_PTS * 512 }; u8* m = NULL;
+        if (SUCCEEDED(s_probe_rb->lpVtbl->Map(s_probe_rb, 0, &rr, (void**)&m)) && m) {
+          static const char* const pn[PROBE_PTS] = { "CENTRE (crosshair)", "100 px LEFT", "100 px RIGHT", "100 px UP", "100 px DOWN" };
+          for (int j = 0; j < PROBE_PTS; j++) {
+            fprintf(f, "== %s%c", pn[j], 10);
+            u32 pv[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu }, prt = 0;
+            for (u32 i = 0; i < s_probe_n; i++) {
+                const ProbeRec* p = &s_probe_rec[i];
+                u32 v[2]; memcpy(v, m + ((size_t)i * PROBE_PTS + j) * 512, 8);
+                const int wide = p->dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT;
+                if (!wide) v[1] = 0;
+                if (p->rt == prt && v[0] == pv[0] && v[1] == pv[1]) continue;
+                if (wide) fprintf(f, "op%u rt=0x%08X fp=0x%08X n=%u blend=%u t0=0x%08X fmt=0x%02X %ux%u -> %08X%08X (fp16)%c",
+                                  p->d, p->rt, p->fp, p->n, p->blend, p->t0, p->t0fmt, p->t0w, p->t0h, v[1], v[0], 10);
+                else fprintf(f, "op%u rt=0x%08X fp=0x%08X n=%u blend=%u t0=0x%08X fmt=0x%02X %ux%u -> rgba %u %u %u %u%c",
+                             p->d, p->rt, p->fp, p->n, p->blend, p->t0, p->t0fmt, p->t0w, p->t0h,
+                             v[0] & 255, (v[0] >> 8) & 255, (v[0] >> 16) & 255, v[0] >> 24, 10);
+                pv[0] = v[0]; pv[1] = v[1]; prt = p->rt;
+            }
+            fprintf(f, "%c", 10);
+          }
+            D3D12_RANGE wr = { 0, 0 }; s_probe_rb->lpVtbl->Unmap(s_probe_rb, 0, &wr);
+        }
+    }
+    fclose(f);
+    fprintf(stderr, "[probe] crosshair pixel: %u draws -> logs\\probe.txt%c", s_probe_n, 10);
+}
+
 /* Set by the present entry point: 1 = this batch ends with a swapchain
  * Present, 0 = execute the recorded draws only. An OFFSCREEN-only batch (a
  * render-to-texture pass) must still run -- it is what fills the texture a
@@ -9117,6 +9389,7 @@ static void render_frame_impl(void)
             }
             D3D12_GPU_DESCRIPTOR_HANDLE gh_base;
             s_d3d.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &gh_base);
+            if (s_probe_arm == 2) { s_probe_arm = 0; s_probe_on = 1; s_probe_n = 0; }   /* v221 */
             int cur_rt = -1;                       /* target A: -1 = backbuffer */
             D3D12_CPU_DESCRIPTOR_HANDLE cur_dsv = dsv_handle;   /* depth of the bound target */
             float vp_last_w = 0, vp_last_h = 0;    /* for DRAWARGS */
@@ -9452,12 +9725,14 @@ static void render_frame_impl(void)
                   } }
                 if (_p2) { const u64 t = __rdtsc(); s_rp_cyc[2] += t - _cA; _cA = t; }
                 if (dr->cull >> 24) s_d3d.cmd_list->lpVtbl->OMSetStencilRef(s_d3d.cmd_list, dr->stencil_ref);   /* v178 */
-                if (dr->ib_count && s_vp_ib)
+                if (hud_draw_hidden(dr)) { /* v203: HUD hidden */ }
+                else if (dr->ib_count && s_vp_ib)
                     s_d3d.cmd_list->lpVtbl->DrawIndexedInstanced(s_d3d.cmd_list,
                         dr->ib_count, 1, dr->ib_first, dr->gf ? 0 : (INT)(dr->vb_byte_offset / 256), 0);
                 else
                 s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list,
                     dr->vertex_count, 1, dr->vb_byte_offset / 256, 0);
+                if (s_probe_on && !hud_draw_hidden(dr)) probe_after_draw(cur_rt, d, dr);   /* v221 */
                 /* v125: depth may have been written (zc_convert re-copies). */
                 if (cur_zi >= 0 && (!(dr->cull & 0x100u) || (dr->cull & 0x400u)))
                     s_zt_dirty[cur_zi] = 1;
@@ -9916,6 +10191,7 @@ skip_dump_consider: ;
             fprintf(stderr, "[RSXCAP] movie ended: capturing %u frames%c", live_left, 10); } }
       if (!live_left && (GetAsyncKeyState(VK_F12) & 0x8000) && !(GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
           live_left = 3;
+          if (!s_probe_on) s_probe_arm = 1;   /* v221: and the crosshair probe */
           fprintf(stderr, "[RSXCAP] F12 capture requested%c", 10);
       }
       if (!live_left && now - lastchk > 1000) {
@@ -9936,6 +10212,10 @@ skip_dump_consider: ;
           s_cap_manifest_only = 0;
           s_cap_batch_n++;
       } }
+    if (s_present_this_frame && !s_in_midflush) {   /* v221: probe frame done / next frame probes */
+        if (s_probe_on) probe_finish();
+        else if (s_probe_arm == 1) s_probe_arm = 2;
+    }
     { const char* cap = getenv("RSX_CAP");
       if (cap) {
         static int s_cap_parsed = 0;
@@ -10017,6 +10297,7 @@ skip_dump_consider: ;
       if (vs < 0) { const char* e = getenv("RSX_VSYNC"); vs = e ? atoi(e) : 0;
                     if (vs < 0) vs = 0; if (vs > 4) vs = 4;
                     if (vs) fprintf(stderr, "[D3D12] vsync on, sync interval %d%c", vs, 10); }
+      if (g_rsx_vsync_live >= 0 && g_rsx_vsync_live <= 4) vs = g_rsx_vsync_live;   /* v216 */
       double _pt = perf_on() ? perf_now() : 0.0;
       present_blit(vs);
       ft_note_present();
@@ -11027,28 +11308,63 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
  * non-indexed 4-vertex strip (prim 6); without this it fell to the fixed-
  * function fallback with is_vp=0 (no vertex-program transform -> the quad
  * collapsed to a line) and textured=0 (the Y/U/V planes never sampled). */
+/* v221: strips and fans continue across DRAW batches. One BEGIN/END sends a
+ * long strip as several DRAW_ARRAYS / DRAW_INDEX_ARRAY entries of at most 256
+ * and the RSX assembles them as one stream; converting each batch as its own
+ * strip lost the two triangles that bridge every batch boundary -- one grid
+ * cell of the mesh, i.e. the rectangular holes in the sky dome (the clear
+ * colour showing through: white, or black) and in the water. The last two
+ * vertices, the fan centre and the position in the strip now carry over to
+ * the next batch of the same BEGIN/END. RSX_STRIP_JOIN=0 = the old way. */
+typedef struct { u32 epoch, end, a, b, c0, seg; int valid, fan, idx; } StripCarry;
+static StripCarry s_sc;
+static int strip_carry_get(int fan, int idx, u32 first, u32* a, u32* b, u32* c0, u32* seg)
+{
+    static int en = -1;
+    if (en < 0) { const char* e = getenv("RSX_STRIP_JOIN"); en = e ? atoi(e) : 1; }
+    const u32 ep = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+    if (!en || !s_sc.valid || s_sc.epoch != ep || s_sc.end != first || s_sc.fan != fan || s_sc.idx != idx) return 0;
+    *a = s_sc.a; *b = s_sc.b; *c0 = s_sc.c0; *seg = s_sc.seg;
+    { static int lg = 0; if (lg < 4) { lg++; fprintf(stderr, "[STRIPJOIN] %s %s batch at %u continues the stream (pos %u)%c",
+          idx ? "indexed" : "arrays", fan ? "fan" : "strip", first, *seg, 10); } }
+    return 1;
+}
+static void strip_carry_put(int fan, int idx, u32 end, u32 a, u32 b, u32 c0, u32 seg)
+{
+    s_sc.epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+    s_sc.end = end; s_sc.a = a; s_sc.b = b; s_sc.c0 = c0; s_sc.seg = seg;
+    s_sc.fan = fan; s_sc.idx = idx; s_sc.valid = 1;
+}
 static u32 upload_strip_vp(const rsx_state* state, u32 first, u32 count, int fan)
 {
     vp_fast_prep(state);
     extern uint8_t* vm_base;
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!vp_has_attrs(state)) return 0;
-    if (count < 3) return 0;
-    u32 tris = count - 2;
+    if (!count) return 0;
+    u32 a = 0, b = 0, c0 = 0, seg = 0;
+    strip_carry_get(fan, 0, first, &a, &b, &c0, &seg);
     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
-    if (tris * 3 > maxv) tris = maxv / 3;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
         + (u64)T_PARITY * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
     u32 o = 0;
-    for (u32 t = 0; t < tris; t++) {
-        u32 i0 = fan ? 0 : t;
-        /* strip winding alternates per triangle to keep facing consistent */
-        u32 i1 = t + 1, i2 = t + 2;
-        if (!fan && (t & 1)) { u32 tmp = i1; i1 = i2; i2 = tmp; }
-        read_vp_vertex(state, first + i0, &out[o*16]); o++;
-        read_vp_vertex(state, first + i1, &out[o*16]); o++;
-        read_vp_vertex(state, first + i2, &out[o*16]); o++;
+    for (u32 k = 0; k < count; k++) {
+        const u32 ix = first + k;
+        if (seg >= 2 && o + 3 <= maxv) {
+            /* strip winding alternates per triangle to keep facing consistent */
+            u32 i0, i1, i2;
+            if (fan)          { i0 = c0; i1 = b; i2 = ix; }
+            else if (seg & 1) { i0 = b;  i1 = a; i2 = ix; }
+            else              { i0 = a;  i1 = b; i2 = ix; }
+            read_vp_vertex(state, i0, &out[o*16]); o++;
+            read_vp_vertex(state, i1, &out[o*16]); o++;
+            read_vp_vertex(state, i2, &out[o*16]); o++;
+        }
+        if (fan) { if (seg == 0) c0 = ix; }
+        else a = b;
+        b = ix; seg++;
     }
+    strip_carry_put(fan, 0, first + count, a, b, c0, seg);
     s_d3d.vp_vb_offset += o * VP_VERT_STRIDE;
     return o;
 }
@@ -11463,7 +11779,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     extern uint8_t* vm_base;
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!vp_has_attrs(state)) return 0;
-    if (count < 3) return 0;
+    if (!count) return 0;
     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
         + (u64)T_PARITY * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
@@ -11473,7 +11789,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     u32* src = vp_decode_indices(state, first, count);
     if (!src) return 0;
     static u32* tl = NULL; static u32 tl_cap = 0;
-    u32 need = (count - 2) * 3;
+    u32 need = count * 3;   /* v221: a continued strip makes up to count triangles */
     if (need > tl_cap) { free(tl); tl_cap = need + 4096; tl = (u32*)malloc((size_t)tl_cap * 4); }
     if (!tl) { tl_cap = 0; return 0; }
     const int is16 = ((state->index_array_dma >> 4) & 0xF) == 1;
@@ -11483,6 +11799,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     const u32 rv = state->restart_index;
     u32 n = 0, seg = 0;            /* seg = index position within the current strip */
     u32 a = 0, b = 0, c0 = 0;      /* c0: fan centre */
+    strip_carry_get(fan, 1, first, &a, &b, &c0, &seg);   /* v221 */
     static u32 s_cuts = 0;
     for (u32 k = 0; k < count; k++) {
         u32 ix = src[k];
@@ -11502,6 +11819,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     }
     { static int lg = 0; if (rs > 0 && s_cuts && lg < 3) { lg++;
         printf("[RESTART] strip draw count=%u -> %u list indices (cuts so far %u)%c", count, n, s_cuts, 10); } }
+    strip_carry_put(fan, 1, first + count, a, b, c0, seg);   /* v221 */
     if (!n) return 0;
     if (n > maxv) n = maxv - maxv % 3;
     u32 nv = vp_indexed_core(state, tl, n, out, maxv);

@@ -48,13 +48,19 @@ static u32 s_fsr_slots = FSR_HIST_SLOTS;   /* what was actually allocated */
 #define FSR_HIST_STRIDE 8448u            /* vp_c[512] + posscale/posoffset/branch = 8240 B, 256-aligned */
 #define FSR_MAP_N       32768u           /* power of two (v189: 8192 -> 32768 with the slots) */
 
+static volatile int g_fsr_user = -1;   /* v220: in-game menu: -1 = as RSX_FSR, 0 off, 1 on */
 int fsr_mode(void)
 {
     static int m = -1;
     if (m < 0) { const char* e = getenv("RSX_FSR"); m = e ? atoi(e) : 0; if (m < 0) m = 0;
                  if (m) fprintf(stderr, "[FSR] requested (mode %d: native AA)%c", m, 10); }
+    if (g_fsr_user >= 0) return g_fsr_user ? (m > 0 ? m : 1) : 0;
     return m;
 }
+/* v220: live switch. Off: the render thread drops its context at the end of
+ * the next frame and the scene stops jittering; on: it picks the scene
+ * surface again and makes a fresh context (history starts clean). */
+void rsx_set_fsr(int on) { g_fsr_user = on ? 1 : 0; fprintf(stderr, "[FSR] %s from the menu%c", on ? "on" : "off", 10); }
 static volatile LONG g_fsr_live;          /* render thread has a context: record side jitters */
 static volatile u32  g_fsr_scene_off;     /* render thread's pick of the scene colour surface */
 static u32 s_fsr_rec_frame = 1;           /* FIFO thread: presented frames */
@@ -1019,7 +1025,16 @@ static void fsr_note_scene_draw(const D3D12DrawRecord* dr, int slot)
 /* Render thread, end of a presented frame: pick next frame's scene surface. */
 static void fsr_frame_end(void)
 {
-    if (!fsr_mode()) return;
+    if (!fsr_mode()) {   /* v220: switched off live */
+        if (g_fsr_live || s_fsr_ctx) {
+            InterlockedExchange(&g_fsr_live, 0); g_fsr_scene_off = 0;
+            s_fsr_slot = -1; s_fsr_mv_started = 0; s_fsr_done = 1;
+            for (int i = 0; i < MAX_OFF_RTS; i++) s_fsr_cnt[i] = 0;
+            fsr_release();
+            fprintf(stderr, "[FSR] off%c", 10);
+        }
+        return;
+    }
     int best = -1; u32 bn = 0;
     for (int i = 0; i < MAX_OFF_RTS; i++) {
         if (s_fsr_cnt[i] > bn) { bn = s_fsr_cnt[i]; best = i; }

@@ -717,7 +717,13 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         } else {
             mode = "r+b";
         }
-        FILE* fp = fopen(file_path, mode);
+        /* v208: a whole-file write goes to <file>.tmp and replaces the old file
+         * only once it is complete, so quitting (Alt+F4) mid-save can't leave a
+         * half-written save. */
+        char tmp_path[1100]; int use_tmp = 0;
+        FILE* fp = NULL;
+        if (mode[0] == 'w') { snprintf(tmp_path, sizeof tmp_path, "%s.tmp", file_path); fp = fopen(tmp_path, "wb"); use_tmp = fp != NULL; }
+        if (!fp) fp = fopen(file_path, mode);
         if (!fp) {
             fp = fopen(file_path, "wb");
         }
@@ -737,6 +743,17 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         size_t wrote = fwrite(set->fileBuf, 1, write_size, fp);
         int failed = wrote != write_size;
         if (fclose(fp) != 0) failed = 1;
+        if (use_tmp) {
+#ifdef _WIN32
+            if (failed || !MoveFileExA(tmp_path, file_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { remove(tmp_path); failed = 1; }
+#else
+            if (failed || rename(tmp_path, file_path) != 0) { remove(tmp_path); failed = 1; }
+#endif
+        }
+        { FILE* lf = fopen("logs\\saves.txt", "a");   /* v208: when the game saves */
+          if (lf) { time_t t = time(NULL); struct tm* lt = localtime(&t); char ts[32] = "";
+                    if (lt) strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", lt);
+                    fprintf(lf, "%s  saved %s (%u bytes)%s\n", ts, file_path, (unsigned)wrote, failed ? "  FAILED" : ""); fclose(lf); } }
         if (!failed && set->fileType == CELL_SAVEDATA_FILETYPE_SECUREFILE)
             pfd_add(save_path, name);
         return failed ? CELL_SAVEDATA_ERROR_ACCESS_ERROR : (s32)wrote;

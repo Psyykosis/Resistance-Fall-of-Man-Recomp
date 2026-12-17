@@ -200,7 +200,7 @@ volatile int  g_kbm_capture = 1;          /* read by the window's WM_SETCURSOR *
 void*         g_kbm_hwnd = NULL;          /* set by the window owner */
 
 enum { KA_NONE = 0, KA_BTN, KA_LS_UP, KA_LS_DOWN, KA_LS_LEFT, KA_LS_RIGHT,
-       KA_RS_UP, KA_RS_DOWN, KA_RS_LEFT, KA_RS_RIGHT, KA_INTERACT };
+       KA_RS_UP, KA_RS_DOWN, KA_RS_LEFT, KA_RS_RIGHT, KA_INTERACT, KA_PORTMENU };
 typedef struct { int vk; int act; u16 btn; } KbmBind;
 static KbmBind s_kbm[96]; static int s_kbm_n = 0;
 static double s_kbm_sens = 1.0, s_kbm_dz = 0.28, s_kbm_smooth = 0.03;
@@ -245,6 +245,7 @@ static int kbm_action(const char* a, u16* btn)
         {"DPAD_UP",KA_BTN,CELL_PAD_CTRL_UP},{"DPAD_DOWN",KA_BTN,CELL_PAD_CTRL_DOWN},
         {"DPAD_LEFT",KA_BTN,CELL_PAD_CTRL_LEFT},{"DPAD_RIGHT",KA_BTN,CELL_PAD_CTRL_RIGHT},
         {"INTERACT",KA_INTERACT,0},
+        {"PORTMENU",KA_PORTMENU,0},   /* v224: the in-game menu's key (read by overlay.cpp, not a pad input) */
     };
     for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++)
         if (!_stricmp(a, t[i].n)) { *btn = t[i].btn; return t[i].act; }
@@ -288,6 +289,7 @@ static const char* s_kbm_default =
     "ESC = START        # pause\n"
     "ENTER = START\n"
     "TAB = SELECT\n"
+    "F1 = PORTMENU      # the port's in-game menu\n"
     "\n"
     "# Look with the arrow-free keys too (optional)\n"
     "I = RS_UP\nK = RS_DOWN\nJ = RS_LEFT\nL = RS_RIGHT\n"
@@ -316,6 +318,8 @@ volatile double g_ml_deg_per_count = 0.05;   /* already x mouse_sensitivity */
 volatile int g_ml_invert_y = 0;
 volatile int g_ml_fed_rx = 0, g_ml_fed_ry = 0;   /* last stick deflection fed (-127..127) */
 volatile long g_kbm_ml_dx = 0, g_kbm_ml_dy = 0;  /* mouse counts for the direct look */
+volatile long g_kbm_raw_dx = 0, g_kbm_raw_dy = 0;  /* v202: raw mouse counts nobody else consumes */
+volatile int g_pad_kbm_block = 0;   /* v202: nonzero = keyboard & mouse feed a neutral pad (a tool has the input) */
 /* v151: when the keyboard+mouse pad last fed port 0 (a connected controller
  * takes the port and this stops), and whether the look keys (RS_*) drove the
  * stick instead of the mouse: the look code only cancels the stick's turning
@@ -413,6 +417,7 @@ static void kbm_load(void)
         if (!_stricmp(k, "menu_mouse_step"))  { s_menu_step = atol(v); continue; }
         int vk = kbm_key(k); u16 btn = 0; int act = kbm_action(v, &btn);
         if (!vk || !act) { printf("[controls] ignored line: %s = %s\n", k, v); continue; }
+        if (act == KA_PORTMENU) continue;   /* v224 */
         if (act == KA_INTERACT) g_rfom_kbm_interact_bound = 1;
         if (s_kbm_n < (int)(sizeof s_kbm / sizeof s_kbm[0])) { s_kbm[s_kbm_n].vk = vk; s_kbm[s_kbm_n].act = act; s_kbm[s_kbm_n].btn = btn; s_kbm_n++; }
     }
@@ -422,6 +427,20 @@ static void kbm_load(void)
     printf("[controls] %d bindings loaded from controls.txt (sens %.2f, deadzone %.2f, mouse look %s, %.3f deg/count)\n",
            s_kbm_n, s_kbm_sens, s_kbm_dz, g_ml_mode ? "direct" : "stick", g_ml_deg_per_count);
 }
+
+/* v214: the in-game menu (project/overlay.cpp) changes these live */
+double kbm_get_sens(void) { return s_kbm_sens; }
+int kbm_get_invert(void) { return s_kbm_invert; }
+void kbm_set_live(double sens, int invert)
+{
+    if (sens > 0.0) s_kbm_sens = sens;
+    s_kbm_invert = invert ? 1 : 0;
+    g_ml_deg_per_count = s_ml_deg * s_kbm_sens;
+    g_ml_invert_y = s_kbm_invert;
+}
+volatile int g_rfom_zoom_mode_live = -1;   /* v214: -1 = RFOM_ZOOM_MODE, 0 toggle, 1 hold */
+volatile int g_kbm_reload_req = 0;         /* v215: re-read controls.txt at the next poll */
+volatile int g_pad_block_all = 0;          /* v214: the controller feeds a neutral pad too (the menu has it) */
 
 static u8 kbm_mouse_axis(double v)
 {
@@ -484,6 +503,127 @@ static u32 kbm_unswap(u32 hsb)
     return (u32)(((out >> 8) & 0xFF) | ((u32)NSW(out & 0xFF) << 8));
 #undef NSW
 }
+/* v206 / v207: zoom (R3) for keyboard & mouse (src 0) and the controller
+ * (src 1, XInput pad 0). The game ignores the zoom click while the right
+ * stick is deflected -- on PS3 R3 is a click OF that stick, so a turning
+ * player could not zoom in or out until the stick was still; the mouse feeds
+ * that stick, so any mouse movement swallowed the click. Here the zoom input
+ * sets a target zoom state (hold: zoomed while held; toggle: flipped on each
+ * click) and presses go out whenever the game's zoom (read from the view
+ * FOV) differs: R3 + centred right stick in the same poll (a retry centres
+ * the stick one poll first), held until the FOV shows the flip (max 100 ms),
+ * released for 2 polls + 15 ms. Returns 1 while the right stick must read
+ * centred (a controller's turning pauses for those few frames).
+ * RFOM_ZOOM_MODE = hold (default) | toggle; RFOM_ZOOM_FIX=0 = old pass-through. */
+/* v208: the game keeps a logical zoom flag L and only SHOWS it when the
+ * weapon allows: a reload / melee drops the view out of zoom but L stays on,
+ * and the view zooms back by itself when the action ends (zoom.txt: unzoom,
+ * then zoomed ~1.3 s later with no press). An R3 press during that time
+ * toggles L without anything visible. v207 pressed to unzoom AFTER the game
+ * re-zoomed (a 1-2 frame zoom flash when the key was let go during a reload)
+ * and pressed during the reload while still held (which turned L off and the
+ * zoom came back only on a later retry). Now the port tracks its estimate of
+ * L: a press toggles it; a press with the view showing that isn't followed by
+ * a flip within 100 ms didn't land (sprint etc.) and is undone (retry every
+ * 300 ms); an unzoom we didn't cause = suspended (L stays); a zoom we didn't
+ * cause = L on, not suspended. Presses go out whenever L != the wanted state
+ * -- during a suspension too, so letting go mid-reload turns L off before the
+ * game can zoom back. Suspended over 2.5 s with nothing coming back = the
+ * game cleared L itself (weapon switch). */
+typedef struct { int kwas, tries, target, st, relp, pending, L, susp, vis_prev, z0, flipped, ghold, l1, fz; ULONGLONG t_st, t_try, t_susp, t_mis, t_l1up; double lastfov; } ZoomState;
+static int zoom_filter(int src, u16* btns, ULONGLONG now)
+{
+    static int mode = -1, fix = 1, fe = -1;
+    static ZoomState zs_[2];
+    if (mode < 0) { const char* e = getenv("RFOM_ZOOM_MODE"); mode = (e && !_stricmp(e, "toggle")) ? 0 : 1;
+                    const char* f = getenv("RFOM_ZOOM_FIX"); fix = f ? atoi(f) : 1;
+                    char mp[MAX_PATH] = ""; GetModuleFileNameA(NULL, mp, MAX_PATH);
+                    const char* b = strrchr(mp, '\\'); b = b ? b + 1 : mp;
+                    fe = _stricmp(b, "ResistanceFoM.exe") ? 0 : 1;
+                    for (int i = 0; i < 2; i++) zs_[i].vis_prev = -1;
+                    if (fix && !fe) printf("[controls] zoom: %s\n", mode ? "hold" : "toggle"); }
+    if (g_rfom_zoom_mode_live >= 0) mode = g_rfom_zoom_mode_live;   /* v214 */
+    if (!fix || fe || src < 0 || src > 1) return 0;
+    ZoomState* z = &zs_[src];
+    const int key = (*btns & CELL_PAD_CTRL_R3) != 0;
+    *btns &= (u16)~CELL_PAD_CTRL_R3;
+    const double fov = g_rfom_view_fov;
+    const int vis = fov > 1.0 && fov < 78.0;   /* zoomed view (gameplay view is 82) */
+    const int moving = fabs(fov - z->lastfov) > 0.01; z->lastfov = fov;
+    FILE* zf = NULL; static int nlog = 0;
+    #define ZLOG(...) do { if (src == 0 && nlog < 600) { if (!zf) zf = fopen("logs\\zoom.txt", nlog ? "a" : "w"); if (zf) { nlog++; fprintf(zf, __VA_ARGS__); } } } while (0)
+    /* v211: alt fire (L1). The Fareye's time slow scopes in while held and
+     * the game ENDS the zoom when it's let go (its zoom flag is cleared, not
+     * suspended): an unzoom within 250 ms of letting go of L1 is that. */
+    { const int l1 = (*btns & CELL_PAD_CTRL_L1) != 0;
+      if (z->l1 != l1) ZLOG("%llu alt fire %s\n", now, l1 ? "down" : "up");
+      if (z->l1 && !l1) z->t_l1up = now;
+      z->l1 = l1; }
+    if (z->vis_prev < 0) { z->vis_prev = vis; z->L = vis; }
+    if (vis != z->vis_prev) {
+        ZLOG("%llu view %s (fov %.2f)\n", now, vis ? "zoomed" : "unzoomed", fov);
+        /* v209: only the FIRST flip of the view during one of our presses is ours.
+         * Zoom + melee together: our press zoomed, the melee unzoomed 15 ms later
+         * (still inside our press) -- that was taken as ours, so the suspension
+         * was missed, the presses during the melee were judged "didn't land" and
+         * undone, and the estimate ended up inverted (holding = unzoomed). */
+        const int ours = z->st == 2 && !z->flipped && z->vis_prev == z->z0;
+        if (ours) z->flipped = 1;
+        if (!ours) {                                        /* not ours: the game did it */
+            /* v209b: the game zooming by itself from an unzoomed, not-suspended
+             * view while the zoom key is up = it wants the zoom (the Fareye's alt
+             * fire scopes in by itself): leave it alone until the key changes or
+             * the game unzooms again. A zoom coming back after a reload/melee
+             * (suspended) still gets undone if the key was let go. */
+            if (vis) { if (!z->susp) z->fz = 1;   /* v212: this zoom belongs to alt fire */
+                       if (!z->susp && !z->target) { z->ghold = 1; ZLOG("%llu   game zoomed by itself (alt fire): left alone\n", now); }
+                       else ZLOG("%llu   game zoomed back\n", now);
+                       z->L = 1; z->susp = 0; }
+            else if (z->ghold) { z->ghold = 0; z->L = 0; ZLOG("%llu   game unzoomed itself again\n", now); }
+            else if (!z->l1 && (z->fz || (z->t_l1up && now - z->t_l1up < 1500))) {
+                z->L = 0; z->susp = 0; z->tries = 0; ZLOG("%llu   alt fire let go: the game ended the zoom\n", now); }
+            else if (z->L) { z->susp = 1; z->t_susp = now; ZLOG("%llu   game dropped the zoom (suspended)\n", now); }
+        } else if (vis) z->susp = 0;
+        if (!vis) z->fz = 0;
+        z->vis_prev = vis;
+    }
+    /* v209: safety net -- not suspended, no press going, and the view has
+     * disagreed with the estimate for 250 ms: believe the view */
+    if (!z->susp && z->st == 0 && vis != z->L && !moving) {
+        if (!z->t_mis) z->t_mis = now;
+        else if (now - z->t_mis > 250) { z->L = vis; z->t_mis = 0; ZLOG("%llu   resync: L %d\n", now, z->L); }
+    } else z->t_mis = 0;
+    if (z->susp && now - z->t_susp > 2500) {                /* never came back: the game cleared it */
+        z->susp = 0; z->L = vis; ZLOG("%llu   suspension timed out\n", now);
+    }
+    { const int tg = mode ? key : (key && !z->kwas ? !z->L : z->target);
+      if (!mode && key && !z->kwas) { z->tries = 0; z->pending = 1; }
+      if (tg != z->target) { z->target = tg; z->tries = 0; } }
+    if (key != z->kwas) z->ghold = 0;
+    z->kwas = key;
+    if (!mode && z->st == 0 && (z->L == z->target || z->tries >= 2)) z->pending = 0;
+    if (mode && z->tries >= 2 && now - z->t_try > 300) z->tries = 0;   /* hold: keep trying slowly while blocked */
+    if (z->st == 0 && z->L != z->target && !moving && z->tries < 2 && (mode || z->pending) && !z->ghold
+        && !(mode && z->fz && z->L && !z->target)) {   /* start a press; v213: an alt-fire zoom (fz) is never pressed out -- it ends when alt fire is let go */
+        z->st = z->tries ? 1 : 2; z->t_st = now; z->t_try = now; z->z0 = vis; z->flipped = 0; z->tries++;
+        z->L ^= 1;
+        ZLOG("%llu press (src %d, key %d, try %d, view %s%s) -> L %d\n", now, src, key, z->tries,
+             vis ? "zoomed" : "unzoomed", z->susp ? ", suspended" : "", z->L);
+    }
+    int centre = 0;
+    if (z->st == 1) { centre = 1; z->st = 2; }                        /* retry: one poll of centred stick first */
+    else if (z->st == 2) { centre = 1; *btns |= CELL_PAD_CTRL_R3;
+        if (z->flipped) { z->st = 3; z->relp = 0; z->t_st = now; z->tries = 0; }
+        else if (now - z->t_st >= 100) {
+            if (!z->susp) { z->L ^= 1; ZLOG("%llu   no flip: press didn't land, L %d\n", now, z->L); }   /* undo */
+            else z->tries = 0;                                        /* suspended: assume it landed */
+            z->st = 3; z->relp = 0; z->t_st = now; } }
+    else if (z->st == 3) { centre = 1;                                /* release */
+        if (++z->relp >= 2 && now - z->t_st >= 15) z->st = 0; }
+    #undef ZLOG
+    if (zf) fclose(zf);
+    return centre;
+}
 static void pad_poll_keyboard(void)
 {
     static int off = -1;
@@ -491,6 +631,7 @@ static void pad_poll_keyboard(void)
     if (off) return;
     static int loaded = 0;
     if (!loaded) { loaded = 1; kbm_load(); }
+    { extern volatile int g_kbm_reload_req; if (g_kbm_reload_req) { g_kbm_reload_req = 0; kbm_load(); } }   /* v215: the in-game menu rebound a key */
 
     PadHostState* hs = &s_host_state[0];
     if (!pad_host_window_focused()) {
@@ -522,6 +663,16 @@ static void pad_poll_keyboard(void)
             ClipCursor(&one);
         }
     } else ClipCursor(NULL);
+    if (g_pad_kbm_block) {   /* v202 */
+        hs->buttons = 0; g_rfom_use_kbm = 0; hs->connected = 1;
+        hs->analog_lx = hs->analog_ly = hs->analog_rx = hs->analog_ry = 128;
+        hs->trigger_l2 = hs->trigger_r2 = 0;
+        memset(&hs->press_right, 0, (size_t)(&hs->press_r1 - &hs->press_right) + 1);
+        InterlockedExchange(&g_kbm_mouse_dx, 0); InterlockedExchange(&g_kbm_mouse_dy, 0);
+        InterlockedExchange(&g_kbm_ml_dx, 0); InterlockedExchange(&g_kbm_ml_dy, 0);
+        if (!g_pad_block_all) InterlockedExchange(&g_kbm_wheel, 0);   /* v214b: the in-game menu reads the wheel */
+        return;
+    }
 
     /* Wheel: each notch is a short press. */
     static int wheel_up_frames = 0, wheel_dn_frames = 0;
@@ -642,6 +793,7 @@ static void pad_poll_keyboard(void)
         btns = m; lx = ly = krx = kry = 0; interact = 0;
         mdx = mdy = 0;                       /* the mouse is the highlight here, not a stick */
       } }
+    const int zoom_centre = zoom_filter(0, &btns, now);   /* v206 (see zoom_filter) */
     double ix = (double)mdx / dt, iy = (double)mdy / dt;
     double al = s_kbm_smooth > 0 ? 1.0 - exp(-dt / s_kbm_smooth) : 1.0;
     vx += (ix - vx) * al; vy += (iy - vy) * al;
@@ -709,6 +861,31 @@ static void pad_poll_keyboard(void)
         hs->analog_rx = kbm_mouse_axis(fx);
         hs->analog_ry = kbm_mouse_axis(fy);
     }
+    /* v210: weapon wheel. Held E (R2) opens the wheel, which picks the slot the
+     * right stick points at; the mouse fed that stick by its SPEED, so a flick
+     * pointed it for a moment and it sprang back -- moving straight up could
+     * land on a neighbour. While R2 is held the mouse now moves a virtual
+     * cursor (radius RFOM_WHEEL_RADIUS counts, default 250, clamped to the
+     * circle so it slides around the rim), and the stick points at the cursor
+     * at full tilt once it's past a third of the radius. Reset each time the
+     * wheel key goes down. RFOM_WHEEL_CURSOR=0 = old. */
+    { static int en = -1; static double R = 250.0, wx = 0.0, wy = 0.0; static int was = 0;
+      if (en < 0) { const char* e = getenv("RFOM_WHEEL_CURSOR"); en = e ? atoi(e) : 1;
+                    const char* r = getenv("RFOM_WHEEL_RADIUS"); if (r && atof(r) > 20.0) R = atof(r); }
+      const int wheel = en && !menu_raw && (btns & CELL_PAD_CTRL_R2) && g_kbm_capture;
+      if (wheel && !was) wx = wy = 0.0;
+      was = wheel;
+      if (wheel) {
+          wx += (double)mdx; wy += (double)mdy;
+          const double m = sqrt(wx * wx + wy * wy);
+          if (m > R) { wx *= R / m; wy *= R / m; }
+          if (m > R / 3.0) {
+              const double mm = m > R ? R : m, k = 127.0 / mm;   /* unit direction, full tilt */
+              hs->analog_rx = (u8)(128.0 + wx * k + (wx >= 0 ? 0.5 : -0.5));
+              hs->analog_ry = (u8)(128.0 + wy * k + (wy >= 0 ? 0.5 : -0.5));
+          } else hs->analog_rx = hs->analog_ry = 128;
+      } }
+    if (zoom_centre) hs->analog_rx = hs->analog_ry = 128;   /* v206 */
     g_ml_fed_rx = (int)hs->analog_rx - 128; g_ml_fed_ry = (int)hs->analog_ry - 128;
     g_ml_rs_keys = (krx || kry); g_ml_kbm_ms = GetTickCount64();
     hs->trigger_l2 = (u8)((btns & CELL_PAD_CTRL_L2) ? 255 : 0);
@@ -765,6 +942,8 @@ static void pad_poll_xinput(void)
         if (gp->wButtons & XINPUT_GAMEPAD_A)              btns |= CELL_PAD_CTRL_CROSS;
         if (gp->wButtons & XINPUT_GAMEPAD_X)              btns |= CELL_PAD_CTRL_SQUARE;
 
+        const int zc = i == 0 ? zoom_filter(1, &btns, GetTickCount64()) : 0;   /* v207: the controller gets the zoom fix / hold too */
+        if (g_pad_block_all) btns = 0;   /* v214 */
         s_host_state[i].buttons = btns;
         if (i == 0) g_rfom_pad_btns0 = btns;
 
@@ -776,6 +955,9 @@ static void pad_poll_xinput(void)
         s_host_state[i].analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
         s_host_state[i].analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
         s_host_state[i].analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
+        if (zc) s_host_state[i].analog_rx = s_host_state[i].analog_ry = 128;
+        if (g_pad_block_all) { s_host_state[i].analog_lx = s_host_state[i].analog_ly = s_host_state[i].analog_rx = s_host_state[i].analog_ry = 128;
+                               gp->bLeftTrigger = gp->bRightTrigger = 0; }
 
         /* Triggers */
         s_host_state[i].trigger_l2 = gp->bLeftTrigger;

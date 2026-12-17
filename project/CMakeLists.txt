@@ -178,6 +178,12 @@ endif()
 add_executable(${PROJECT_NAME}
     main.cpp
     stubs.cpp
+    overlay.cpp                              # v214: in-game menu (F1)
+    third_party/imgui/imgui.cpp
+    third_party/imgui/imgui_draw.cpp
+    third_party/imgui/imgui_widgets.cpp
+    third_party/imgui/imgui_tables.cpp
+    third_party/imgui/imgui_impl_dx12.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}

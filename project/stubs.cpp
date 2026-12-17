@@ -204,6 +204,97 @@ static void hle_game_process_exitspawn(ppu_context* ctx)
 #endif
 }
 
+/* v220: Apply (Restart) from the in-game menu. Starts the game afresh --
+ * build\ResistanceFoM.exe game\EBOOT.elf, as run.bat does -- with the
+ * settings.bat the menu just wrote applied to the environment, hands the
+ * window over the way exitspawn does (the new copy boots hidden behind this
+ * one and shows itself once its frames flow), then ends this copy. Saves are
+ * written whole to a .tmp and renamed, so ending mid-save loses nothing. */
+extern "C" { volatile int g_rfom_restarting = 0; }
+static DWORD WINAPI rfom_restart_thread(LPVOID)
+{
+    char me[MAX_PATH] = ""; GetModuleFileNameA(NULL, me, MAX_PATH);
+    std::string root = me;
+    root = root.substr(0, root.find_last_of("\\/"));      /* ...\build or ...\build_game */
+    root = root.substr(0, root.find_last_of("\\/"));      /* ...\ResistancePort */
+    const char* base = strrchr(me, '\\'); base = base ? base + 1 : me;
+    /* the game program got CHILD_<X> as <X> too: the front end didn't have those */
+    if (_stricmp(base, "ResistanceFoM.exe")) {
+        std::vector<std::string> drop;
+        LPCH env = GetEnvironmentStringsA();
+        for (LPCH e = env; e && *e; e += strlen(e) + 1)
+            if (!strncmp(e, "CHILD_", 6)) {
+                const char* eq = strchr(e + 6, '=');
+                if (!eq) continue;
+                std::string k(e + 6, (size_t)(eq - (e + 6)));
+                const char* cur = getenv(k.c_str());
+                if (cur && !strcmp(cur, eq + 1)) drop.push_back(k);
+            }
+        if (env) FreeEnvironmentStringsA(env);
+        for (auto& k : drop) SetEnvironmentVariableA(k.c_str(), NULL);
+    }
+    static const char* const boot[] = { "PS3_BOOT_PATH", "PS3_ARGV", "PS3_ENVP", "PS3_EXITSPAWN_DATA", "PS3_HANDOFF", "PS3_HANDOFF_EVENT" };
+    for (const char* k : boot) SetEnvironmentVariableA(k, NULL);
+    /* settings.bat: set "K=V" lines */
+    if (FILE* f = fopen((root + "\\settings.bat").c_str(), "rb")) {
+        char ln[1024];
+        while (fgets(ln, sizeof ln, f)) {
+            const char* p = ln; while (*p == ' ' || *p == '\t') p++;
+            if (_strnicmp(p, "set \"", 5)) continue;
+            p += 5;
+            const char* eq = strchr(p, '='); const char* q = strrchr(p, '"');
+            if (!eq || !q || q < eq) continue;
+            std::string k(p, (size_t)(eq - p)), v(eq + 1, (size_t)(q - eq - 1));
+            SetEnvironmentVariableA(k.c_str(), v.c_str());
+            fprintf(stderr, "[restart] %s=%s\n", k.c_str(), v.c_str());
+        }
+        fclose(f);
+    }
+    HANDLE hevt = NULL; char hinfo[192] = {0};
+    if (!getenv("PS3_NO_HANDOFF") && rsx_d3d12_handoff_info(hinfo, (int)sizeof hinfo)) {
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        hevt = CreateEventA(&sa, TRUE, FALSE, NULL);
+    }
+    { char evs[32]; snprintf(evs, sizeof evs, "%llu", (unsigned long long)(uintptr_t)hevt);
+      SetEnvironmentVariableA("PS3_HANDOFF", hevt ? hinfo : NULL);
+      SetEnvironmentVariableA("PS3_HANDOFF_EVENT", hevt ? evs : NULL); }
+    const std::string exe = root + "\\build\\ResistanceFoM.exe";
+    std::string cmd = "\"" + exe + "\" \"" + root + "\\game\\EBOOT.elf\"";
+    STARTUPINFOA si; PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof si); si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError  = GetStdHandle(STD_ERROR_HANDLE);
+    ZeroMemory(&pi, sizeof pi);
+    std::vector<char> cl(cmd.begin(), cmd.end()); cl.push_back(0);
+    if (!CreateProcessA(exe.c_str(), cl.data(), NULL, NULL, TRUE, 0, NULL, root.c_str(), &si, &pi)) {
+        fprintf(stderr, "[restart] FAILED to start %s (error %lu)\n", exe.c_str(), GetLastError());
+        fflush(stderr);
+        g_rfom_restarting = 0;
+        return 0;
+    }
+    fprintf(stderr, "[restart] started %s\n", exe.c_str()); fflush(stderr);
+    CloseHandle(pi.hThread);
+    g_audio_handoff_mute = 1;
+    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    if (hevt) {
+        HANDLE hs[2] = { hevt, pi.hProcess };
+        const DWORD r = WaitForMultipleObjects(2, hs, FALSE, 90000);
+        fprintf(stderr, "[restart] handoff %s\n", r == WAIT_OBJECT_0 ? "done" : r == WAIT_OBJECT_0 + 1 ? "aborted (new program exited)" : "timed out");
+    }
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), 0);
+    return 0;
+}
+extern "C" void rfom_restart(void)
+{
+    if (InterlockedExchange((volatile LONG*)&g_rfom_restarting, 1)) return;
+    fprintf(stderr, "[restart] Apply (Restart) from the in-game menu\n");
+    HANDLE h = CreateThread(NULL, 0, rfom_restart_thread, NULL, 0, NULL);
+    if (h) CloseHandle(h); else g_rfom_restarting = 0;
+}
+
 /* The toolkit's live debug console + hang watchdog (from runtime/ppu/tests/
  * boot_main.cpp, which the template runner does not include):
  *   PS3_DEBUG=<file>  write a command (threads / stat / hle / mem <hex> [len])
@@ -350,6 +441,29 @@ extern "C" int rfom_jobwait_spin(uint32_t obj)
  * seconds (default 3, 0 = wait forever) and the wait is treated as done. */
 static thread_local int s_fw_n = 0;
 extern "C" void rfom_flagwait_begin(void) { s_fw_n = 0; }
+/* v224: func_000513C0 -- the main thread's wait for a raw-SPU command result
+ * (bit 0x100 of the result block's flags; the command ring is line
+ * 0x10296080). One result never arrived: both raw SPUs idle with the ring
+ * empty and the main thread spinning (F12 freeze, Thu 01:02). After
+ * RINGWAIT_ABANDON seconds (default 3, 0 = wait forever) the wait is treated
+ * as done and the game carries on with that query's old result. */
+static thread_local unsigned long long s_rw_t0 = 0;
+extern "C" void rfom_ringwait_begin(void) { s_rw_t0 = 0; }
+extern "C" int rfom_ringwait_timeout(const char* where)
+{
+    static int lim = -1;
+    if (lim < 0) { const char* e = getenv("RINGWAIT_ABANDON"); lim = e ? atoi(e) : 3; }
+    if (!lim) return 0;
+    const unsigned long long now = GetTickCount64();
+    if (!s_rw_t0) { s_rw_t0 = now; return 0; }
+    if (now - s_rw_t0 < (unsigned long long)lim * 1000ull) return 0;
+    static long n = 0;
+    if (++n <= 20 || (n % 100) == 0)
+        fprintf(stderr, "[ringwait] %s: raw-SPU result never came after %d s -- carrying on (%ld so far)\n", where, lim, n);
+    s_rw_t0 = 0;
+    return 1;
+}
+
 extern "C" int rfom_flagwait_timeout(const char* where)
 {
     static int lim = -1;
@@ -414,6 +528,18 @@ static void rfom_fps_init(void)
     else fprintf(stderr, "[fps] target %d fps: min step %.5f s, max step %s%s\n", m, (double)s_rf_min,
                  mx > 0.0f ? "raised to " : "the game's", mx > 0.0f ? x : "");
 }
+/* v216: the in-game menu's frame rate limit (0 = unlimited = 240, as RFOM_FPS=0) */
+extern "C" void rfom_set_fps(int m)
+{
+    rfom_fps_init();
+    if (s_rf_mode < 0) return;          /* RFOM_FPS=orig: the game's own pacing, left alone */
+    if (m <= 0) m = 240;
+    if (m < 30) m = 30; if (m > 1000) m = 1000;
+    s_rf_min = 1.0f / (float)m;
+    cellGcm_set_waitflip_block(m > 60 ? 0 : 1);
+    s_rf_mode = m;
+    fprintf(stderr, "[fps] target %d fps (in-game menu)\n", m);
+}
 /* v170: scripted player sequences (a chapter's opening walk: input locked,
  * the game walks and turns the player) are timed in frames, and at high frame
  * rates they ended after a fraction of the walk. While one runs (player byte
@@ -421,10 +547,14 @@ static void rfom_fps_init(void)
  * i.e. the original 30 fps; full rate returns with control. RFOM_SCRIPT30=0 off. */
 static volatile int g_rfom_scripted;
 extern "C" volatile unsigned long long g_rfom_play_ms;
+/* v202: 1 = game time (nearly) stopped: both clock steps become 10 us,
+ * so the world holds still while frames keep drawing. Off unless a tool sets it. */
+extern "C" { volatile int g_rfom_time_freeze = 0; }
 extern "C" double rfom_dt_min(uint32_t bits)
 {
     rfom_fps_init();
     float v; memcpy(&v, &bits, 4);
+    if (g_rfom_time_freeze == 1 && v > 0.0f) return 1e-5;
     if (s_rf_mode < 0 || !(v > 0.0f)) return (double)v;
     if (g_rfom_scripted) return (double)v;
     /* v174: menus over the game (pause, options) at 60 fps. At 165 the pause
@@ -441,6 +571,7 @@ extern "C" double rfom_dt_max(uint32_t bits)
 {
     rfom_fps_init();
     float v; memcpy(&v, &bits, 4);
+    if (g_rfom_time_freeze == 1 && v > 0.0f) return 1e-5;
     if (s_rf_mode < 0 || !(v > 0.0f)) return (double)v;
     return (double)(s_rf_max > v ? s_rf_max : v);
 }
@@ -559,9 +690,19 @@ extern "C" int rfom_frame_wait(uint64_t target, uint32_t last_ea)
 #include <cmath>
 static volatile double g_rfom_game_fov = 82.0;   /* last FOV the game set (degrees, before widening) */
 extern "C" volatile double g_rfom_view_fov;   /* v190e: cellPad.c scope mode reads the player's FOV */
-extern "C" double rfom_fov_adjust(double f)
+/* v207: zoom scaled with the FOV setting. Before, the widening tapered off
+ * below 82 so zoomed views kept the game's own FOV (scope 26.57, ADS ~65):
+ * from a 120 view the scope was a 4.4x jump instead of the PS3's 3.3x.
+ * RFOM_ZOOM_FOV=scaled (default): the player's view camera is widened by the
+ * same tan factor at every FOV, so each zoom keeps its PS3 magnification
+ * relative to your view (120: scope ~50, ADS ~103). original = old taper.
+ * Other cameras (the gun's, cutscenes, monitors) keep the taper. */
+static volatile int s_fov_note_view = 0;   /* rfom_fov_note: the camera being set is the player's view */
+/* v214: live values from the in-game menu (project/overlay.cpp); 0 / -1 = the launcher's env */
+extern "C" { volatile int g_rfom_fov_live = 0, g_rfom_zoomfov_live = -1, g_rfom_aim_live = -2; }
+static double rfom_fov_adjust_ex(double f, int view)
 {
-    static double k = -1.0;
+    static double k = -1.0; static int zs = -1;
     const double base = 82.0, zoom = 65.0, d2r = 3.14159265358979323846 / 180.0;
     if (k < 0.0) {
         const char* e = getenv("RFOM_FOV");
@@ -570,16 +711,26 @@ extern "C" double rfom_fov_adjust(double f)
             k = tan(u * 0.5 * d2r) / tan(base * 0.5 * d2r);
             fprintf(stderr, "[fov] horizontal FOV %.0f (game default %.0f)%c", u, base, 10);
         } else k = 1.0;
+        const char* z = getenv("RFOM_ZOOM_FOV");
+        zs = (z && !_stricmp(z, "original")) ? 0 : 1;
     }
+    { static int lastlive = 0; const int lv = g_rfom_fov_live;
+      if (lv >= 30 && lv <= 160 && lv != lastlive) {
+          lastlive = lv; k = fabs((double)lv - base) > 0.01 ? tan(lv * 0.5 * d2r) / tan(base * 0.5 * d2r) : 1.0; } }
+    if (g_rfom_zoomfov_live >= 0) zs = g_rfom_zoomfov_live;
     if (k == 1.0 || !(f > 1.0 && f < 179.0)) return f;
-    double t = (f - zoom) / (base - zoom);
-    if (t < 0.0) t = 0.0;
-    if (t > 1.0) t = 1.0;
-    const double kk = 1.0 + (k - 1.0) * t;
+    double kk = k;
+    if (!(zs && view)) {
+        double t = (f - zoom) / (base - zoom);
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        kk = 1.0 + (k - 1.0) * t;
+    }
     double r = 2.0 * atan(tan(f * 0.5 * d2r) * kk) / d2r;
     if (r > 170.0) r = 170.0;
     return r;
 }
+extern "C" double rfom_fov_adjust(double f) { return rfom_fov_adjust_ex(f, s_fov_note_view); }
 /* v182: the zoom-scaled mouse used the LAST FOV any camera was given. York has
  * other cameras (narrow ones -- spotlight/shadow views, monitors) set after the
  * player's in some places, so looking that way cut the mouse speed as if
@@ -589,6 +740,7 @@ extern "C" double rfom_fov_adjust(double f)
 static volatile uint32_t s_rfom_view_cam = 0;
 extern "C" void rfom_fov_note(uint32_t cam, double f)
 {
+    s_fov_note_view = cam && (cam == s_rfom_view_cam || fabs(f - 82.0) < 0.01);   /* v207 */
     if (!(f > 1.0 && f < 179.0)) return;
     static int any = -1; if (any < 0) any = getenv("RFOM_FOV_ANYCAM") ? 1 : 0;
     if (fabs(f - 82.0) < 0.01) s_rfom_view_cam = cam;
@@ -799,6 +951,7 @@ extern "C" void rfom_jb_jump(ppu_context* ctx, uint32_t buf_ea)
 extern "C" volatile long g_ml_mode, g_kbm_ml_dx, g_kbm_ml_dy;
 extern "C" volatile double g_ml_deg_per_count;
 extern "C" volatile int g_ml_invert_y, g_ml_fed_rx, g_ml_fed_ry, g_kbm_capture, g_ml_rs_keys;
+extern "C" volatile int g_pad_kbm_block;   /* v202 (cellPad.c) */
 extern "C" volatile ULONGLONG g_ml_kbm_ms;
 extern "C" volatile uint32_t g_rfom_opts_ea;
 /* v151: is the right stick the mouse right now? (not a controller, not the look keys) */
@@ -997,6 +1150,7 @@ static void aim_assist_apply(uint32_t player)
         else if (e && (!_stricmp(e, "off") || !strcmp(e, "0"))) mode = 0;
         fprintf(stderr, "[aimassist] %s\n", mode < 0 ? "auto (off with keyboard & mouse, on with a controller)" : mode ? "on" : "off");
     }
+    if (g_rfom_aim_live > -2) mode = g_rfom_aim_live;   /* v214: in-game menu */
     if (!player || player >= 0xF0000000u) return;
     const uint32_t ctrl = vm_read32(player + 0x3E90);
     if (!ctrl || ctrl >= 0xF0000000u) return;
@@ -1019,8 +1173,36 @@ static void aim_assist_apply(uint32_t player)
 }
 
 static ULONGLONG s_ml_script_until;   /* v169: scripted camera active until (ms) */
+/* v219: a field-of-view change from the in-game menu applies at once. The
+ * game only runs its camera setter (func_000B674C, where the widening
+ * happens) when its own FOV changes -- zooming -- so the new value waited for
+ * the next zoom. Here, on the game thread, the view camera's projection is
+ * rescaled in place: +0xC0 P[0][0] and +0xD4 P[1][1] by tan(old/2)/tan(new/2),
+ * and +0x10 (the horizontal FOV the culling uses) set to the new angle; the
+ * game rebuilds view*proj from them every frame. */
+static void fov_live_refresh(void)
+{
+    static int last_fov = 0, last_zs = -1;
+    const int lf = g_rfom_fov_live, lz = g_rfom_zoomfov_live;
+    if (lf == last_fov && lz == last_zs) return;
+    const int first = last_zs == -1 && last_fov == 0;
+    last_fov = lf; last_zs = lz;
+    if (first && lf == 0 && lz < 0) return;            /* nothing changed from the menu yet */
+    const uint32_t cam = s_rfom_view_cam;
+    if (!cam || cam >= 0xF0000000u) return;
+    const double d2r = 3.14159265358979323846 / 180.0;
+    const double oldh = (double)ml_rdf(cam + 0x10);
+    const double newh = rfom_fov_adjust_ex(g_rfom_game_fov, 1) * d2r;
+    if (!(oldh > 0.01 && oldh < 3.1) || !(newh > 0.01 && newh < 3.1)) return;
+    const double r = tan(oldh * 0.5) / tan(newh * 0.5);
+    ml_wrf(cam + 0xC0, (float)(ml_rdf(cam + 0xC0) * r));
+    ml_wrf(cam + 0xD4, (float)(ml_rdf(cam + 0xD4) * r));
+    ml_wrf(cam + 0x10, (float)newh);
+    fprintf(stderr, "[fov] live: %.1f -> %.1f deg\n", oldh / d2r, newh / d2r);
+}
 extern "C" void rfom_mouselook_pre(uint32_t player)
 {
+    fov_live_refresh();   /* v219 */
     if (player) { s_vw_player = player; s_vw_look_ms = GetTickCount64(); }   /* v200 runaway recorder */
     fall_watch(player);   /* v168 */
     { static int en = -1; if (en < 0) { const char* e = getenv("RFOM_AIM_ASSIST_PATCH"); en = e ? atoi(e) : 1; }
@@ -1151,6 +1333,7 @@ extern "C" void rfom_mouselook(uint32_t player)
      * cutscenes, a vehicle) are dropped, not applied in one jump */
     if (now - s_ml_last > 150 || !g_kbm_capture || !ml_stick_is_mouse()) dx = dy = 0;
     if (now < s_ml_script_until) dx = dy = 0;   /* v169: scripted camera */
+    if (g_pad_kbm_block) dx = dy = 0;   /* v202: a tool has the input */
     if (g_rfom_scripted || vm_read8(player + 0x3F07) == 1) dx = dy = 0;   /* v176: input-locked sequence (player +0x3F07) */
     s_ml_last = now;
     /* v150: the game's controller sensitivity (options 0-9, stored as
@@ -1169,7 +1352,7 @@ extern "C" void rfom_mouselook(uint32_t player)
                                                if (zs < 0.0) zs = 0.0; if (zs > 2.0) zs = 2.0; }
       const double f = g_rfom_game_fov, d2r = 3.14159265358979323846 / 180.0;
       if (zs > 0.0 && f < 81.5 && f > 1.0) {
-          const double fa = rfom_fov_adjust(f), fb = rfom_fov_adjust(82.0);
+          const double fa = rfom_fov_adjust_ex(f, 1), fb = rfom_fov_adjust_ex(82.0, 1);
           const double r = tan(fa * 0.5 * d2r) / tan(fb * 0.5 * d2r);
           if (r > 0.0 && r < 1.0) gs *= pow(r, zs);
       } }
@@ -1993,3 +2176,15 @@ extern "C" void ps3_load_prx_modules(void)
  *   // Replace a function call with a direct return
  *   ps3::patches::force_return(0x009A1000, 0);  // return 0
  */
+
+/* v202: the dev tree's own tools live in devonly.inc, which isn't part of the
+ * public source; without it the camera hook does nothing. */
+#if defined(__has_include)
+#if __has_include("devonly.inc")
+#include "devonly.inc"
+#define RFOM_HAVE_DEVONLY 1
+#endif
+#endif
+#ifndef RFOM_HAVE_DEVONLY
+extern "C" void rfom_cam_hook(uint32_t cam) { (void)cam; }
+#endif
